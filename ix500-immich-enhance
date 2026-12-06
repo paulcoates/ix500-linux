@@ -13,9 +13,10 @@ Runs from ix500-immich-enhance.timer. For every asset in IMMICH_ALBUM
   says "upside down". Family prints are mostly people, and faces are only
   detected confidently when upright, so the asset's preview is run through
   OpenCV's YuNet face detector at 0/90/180/270 degrees and the rotation with
-  clearly the strongest upright faces (eyes above mouth) wins. A print with
-  no confident faces, or no clear winner, is not rotated but tagged
-  IMMICH_ROTATION_TAG ("check-rotation") for a person to look at.
+  clearly the strongest upright faces wins. A print with no confident
+  faces, or no clear winner, is left as scanned (prints are fed top edge
+  first, so "as scanned" is normally right); set IMMICH_ROTATION_TAG (e.g.
+  "check-rotation") to also tag those for a person to look at.
 
 Handled assets are recorded in PHOTO_SPOOL_DIR/.enhance-state.json; delete
 an entry (or the file) to have it re-evaluated. --dry-run reports without
@@ -23,7 +24,7 @@ touching Immich; --image FILE just prints the decision for a local image.
 
 Environment: IMMICH_URL, IMMICH_API_KEY, PHOTO_SPOOL_DIR (required);
 IMMICH_ALBUM (default "Scanned Photos"); IMMICH_ROTATION_TAG (default
-"check-rotation"); YUNET_MODEL (default /usr/local/share/ix500-linux/
+empty = don't tag undecided prints); YUNET_MODEL (default /usr/local/share/ix500-linux/
 face_detection_yunet_2023mar.onnx — from github.com/opencv/opencv_zoo,
 sha256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4).
 """
@@ -42,7 +43,7 @@ URL = os.environ.get("IMMICH_URL", "").rstrip("/")
 KEY = os.environ.get("IMMICH_API_KEY", "")
 SPOOL = os.environ.get("PHOTO_SPOOL_DIR", "")
 ALBUM = os.environ.get("IMMICH_ALBUM", "Scanned Photos")
-ROTATION_TAG = os.environ.get("IMMICH_ROTATION_TAG", "check-rotation")
+ROTATION_TAG = os.environ.get("IMMICH_ROTATION_TAG", "")
 MODEL = os.environ.get("YUNET_MODEL", "/usr/local/share/ix500-linux/face_detection_yunet_2023mar.onnx")
 
 FACE_MIN_CONF = 0.75     # per-face confidence to count at all
@@ -198,10 +199,11 @@ def main():
             else:
                 angle, detail = decide_rotation(preview(aid), detector)
                 if angle is None:
-                    if not args.dry_run:
+                    if ROTATION_TAG and not args.dry_run:
                         api("PUT", f"/api/tags/{tag_id(ROTATION_TAG)}/assets", {"ids": [aid]})
-                    state[aid] = {"result": f"tagged {ROTATION_TAG}", "detail": detail}
-                    log(f"{name}: not rotated, tagged '{ROTATION_TAG}' — {detail}")
+                    tagged = f", tagged '{ROTATION_TAG}'" if ROTATION_TAG else ""
+                    state[aid] = {"result": f"undecided{tagged}", "detail": detail}
+                    log(f"{name}: left as scanned{tagged} — {detail}")
                 elif angle == 0:
                     state[aid] = {"result": "upright", "detail": detail}
                     log(f"{name}: already upright — {detail}")
