@@ -95,9 +95,9 @@ Per print (one sheet through the ADF), `scan` writes a *job* to
 
 | File | What |
 |---|---|
-| `<batch>_NNNN.jpg` | **Primary**: sensor lines repaired (see below), JPEG q95 4:4:4 (or TIFF with `PHOTO_PRIMARY_FORMAT=tiff`) |
-| `<batch>_NNNN_original.tif` | The untouched 600dpi capture, lossless deflate TIFF |
-| `<batch>_NNNN_back.jpg` | The back of the print (duplex), JPEG q90. Often carries a handwritten date or names |
+| `<batch>_NNNN.jpg` | **Primary**: sensor lines repaired, straightened and trimmed (see below), JPEG q95 4:4:4 (or TIFF with `PHOTO_PRIMARY_FORMAT=tiff`) |
+| `<batch>_NNNN_original.tif` | The untouched 600dpi capture of the print plus a 6mm border, cropped but never resampled, lossless deflate TIFF |
+| `<batch>_NNNN_back.jpg` | The back of the print (duplex), straightened and trimmed, JPEG q90. Often carries a handwritten date or names |
 | `job.json` | Album, date, file roles, repaired column count |
 
 All three get EXIF Make/Model, plus DateTimeOriginal from `PHOTO_DATE`.
@@ -113,15 +113,39 @@ the job is spooled and never waits on Immich.
 1. uploads each file via `POST /api/assets`
 2. verifies the checksum Immich stored equals the local SHA-1, so a spool
    copy is only deleted once Immich has proven it holds the exact bytes
-3. stacks them in this order: primary on top, then original, then back
-4. adds them to the album named after the batch, creating it on first use
-5. deletes the job from the spool
+3. stacks them in this order: primary on top, then original, then back,
+   explicitly setting the primary and reading it back
+4. tags the primary `date-is-wrong` (`IMMICH_UNDATED_TAG`) unless
+   `PHOTO_DATE` was set, because the scan time isn't when the photo was taken
+5. adds **only the primary** to the `Scanned Photos` album
+   (`IMMICH_ALBUM`). People sort prints into their own albums from there.
+   Immich collapses stacks in the timeline but not in album views, so the
+   original and back are reached through the primary's stack instead.
+6. deletes the job from the spool
 
 Progress is saved to the job's `state.json` after every step, so a crash or
 Immich outage resumes where it left off. Failures send an Apprise alert
 (at most one per `IMMICH_ALERT_INTERVAL` minutes) and a "recovered" message
 afterwards. Requires `IMMICH_URL` and `IMMICH_API_KEY`. The key needs asset
 upload/read, stack create and album create/read/add.
+
+**Deskew and trim (`deskew-trim`, default).** The scanner's own auto-crop is
+turned off (`PHOTO_SWCROP=false`), so the print sits on the plain scanner
+background. A colour-difference outline finds it roughly. That outline also
+takes in the soft shadow a print casts, and the bright glint off its leading
+edge, so the result is 1.5–2.5mm too big. Each side is then refined at full
+resolution to the sharp brightness step where the print actually starts,
+measured in 12 slices and line-fitted. The angle is corrected from those
+edges, the image is rotated (sub-degree, cubic), and the crop goes 0.5mm
+inside the *innermost* point of every edge line. That way a print trimmed
+slightly out of square, or the small kink the trailing edge gets as it
+leaves the rollers, still leaves no background. The original is just the
+print's bounds plus 6mm, cropped without resampling. A white print back on
+the light background often has no clear edge on one side; that side is
+placed from the opposite one using the front's measured size. Any failure
+falls back to the plain capture with a `WARNING` in the notification.
+Measured on a 7×5 print: −0.55° outline estimate refined to −0.36°, all
+four corners clean, ~21s per print on the iX500 container, 673MB peak RSS.
 
 **Sensor-line repair (`repair-lines`).** A sheet-fed scanner reads every page
 through the same fixed sensor pixels, so a scratch or film on the glass marks
@@ -134,7 +158,9 @@ keeps only local maxima (so a line's echo in neighbouring columns doesn't
 also get "repaired"), and ignores a 2% edge margin. Each bad column is then
 fitted as `observed = a·true + b` against its neighbours and the fit is
 inverted, keeping the real detail rather than blurring it. It runs up to 3
-passes for clustered lines and logs every repaired column. No calibration is
+passes for clustered lines and logs every repaired column. On an uncropped
+scan it runs only inside the print (`--roi`, the print's bounds less 3mm),
+because the print's own vertical edges otherwise look exactly like lines. No calibration is
 needed, so it doesn't matter where the auto-crop puts the print. The
 untouched capture is always kept as the original.
 
@@ -156,9 +182,22 @@ crops to the sleeve, and the sleeve adds haze and its own scratches.
 | `PHOTO_REPAIR_LINES` | `true` | sensor-line repair on the primary |
 | `PHOTO_REPAIR_THRESHOLD` | `3` | detection threshold in 0–255 levels. Real lines measured 4–19 |
 | `PHOTO_PRIMARY_FORMAT` | `jpeg` | `tiff` for a lossless primary too |
+| `PHOTO_SWCROP` | `false` | `true` = the scanner's own axis-aligned crop instead of deskew + trim |
 | `PHOTO_BGCOLOR` / `PHOTO_OVERSCAN` | `Default` / `On` | scanner background/overscan options |
 | `PHOTO_BACK_BLANK_STDDEV` | off | e.g. `0.02`: backs below this are parked in `<batch>/blank-backs/` and not uploaded. Every back's stddev is logged; measure first (blank backs measured ~0.015 fed directly, ~0.16 through a carrier) |
 | `KEEP_RAW` | `false` | `true` keeps the raw scanimage TIFFs in `$TMPDIR/ix500-raw-<ts>/` (newest `KEEP_RAW_COUNT`, default 3; skipped below 1GB free) |
+
+**Orientation (`ix500-immich-enhance`).** A systemd timer runs every 2 min.
+For each new primary in Scanned Photos, it decides which way is up and
+applies Immich's *non-destructive* rotate edit (clockwise angle; undoable
+in Immich's editor). Assets someone already edited are left alone. Which way
+is up takes content recognition, so the Immich preview is run through OpenCV's
+YuNet face detector at 0/90/180/270. YuNet still finds clear faces when
+rotated, so each orientation is scored by its lead over the weakest one.
+Prints with no clear verdict are left as scanned (prints are fed top edge
+first); set `IMMICH_ROTATION_TAG` to tag them instead. State is kept in
+`<spool>/.enhance-state.json`. `--image FILE` prints a verdict for a local
+file.
 
 Memory: measured peaks of ~440MB (ImageMagick on an uncropped 600dpi full
 page) and ~370MB (`repair-lines` on a 13MP print). They're never concurrent,
