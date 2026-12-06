@@ -329,7 +329,7 @@ run_photo_scan() {
             id=$(printf '%04d' "$n")
             write_photo_file "$page" "$outdir/$id.tif" tiff
             fronts=$((fronts + 1))
-            echo "  $id front: $(magick identify -ping -format '%wx%h' "$outdir/$id.tif"), $(du -h "$outdir/$id.tif" | cut -f1)"
+            echo "  $id front: $(magick identify -ping -format '%wx%h' "$outdir/$id.tif"), $(wc -c < "$outdir/$id.tif" | awk '{printf "%.1fMB", $1/1048576}')"
         fi
         i=$((i + 1))
     done
