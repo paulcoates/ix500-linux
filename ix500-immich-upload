@@ -12,10 +12,13 @@ each photo scan. For every job in PHOTO_SPOOL_DIR/<batch>/<batch>_NNNN/
      the same as the file being safe)
   3. stack them, and explicitly set + verify the repaired primary as the
      stack's primary asset (then original, then back)
-  4. tag them IMMICH_UNDATED_TAG ("date-is-wrong") unless the job carries a
-     real PHOTO_DATE — scan time is not when the photo was taken
-  5. add them to IMMICH_ALBUM ("Scanned Photos", created on first use);
-     people sort them into their own albums from there
+  4. tag the primary IMMICH_UNDATED_TAG ("date-is-wrong") unless the job
+     carries a real PHOTO_DATE — scan time is not when the photo was taken
+  5. add the primary to IMMICH_ALBUM ("Scanned Photos", created on first
+     use); people sort prints into their own albums from there. Only the
+     primary: Immich collapses stacks in the timeline but not in album
+     views, so album membership for the original/back would show all three.
+     They stay reachable through the primary's stack.
   6. delete the job from the spool
 
 Progress is recorded in the job's state.json after every step, so a crash,
@@ -194,12 +197,12 @@ def process(jobdir):
         state["stack"] = sid
         save(state_path, state)
     if UNDATED_TAG and not job.get("photo_date") and not state.get("tagged"):
-        api("PUT", f"/api/tags/{tag_id(UNDATED_TAG)}/assets", {"ids": ids})
+        api("PUT", f"/api/tags/{tag_id(UNDATED_TAG)}/assets", {"ids": ids[:1]})
         state["tagged"] = UNDATED_TAG
         save(state_path, state)
     if not state.get("album"):
         aid = album_id(ALBUM)
-        api("PUT", f"/api/albums/{aid}/assets", {"ids": ids})
+        api("PUT", f"/api/albums/{aid}/assets", {"ids": ids[:1]})
         state["album"] = aid
         save(state_path, state)
 
