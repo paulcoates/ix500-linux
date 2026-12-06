@@ -217,6 +217,9 @@ run_photo_scan() {
     P_REPAIR="${PHOTO_REPAIR_LINES:-true}"
     P_REPAIR_THRESHOLD="${PHOTO_REPAIR_THRESHOLD:-3}"
     P_PRIMARY_FORMAT="${PHOTO_PRIMARY_FORMAT:-jpeg}"
+    # Scanner-side auto-crop. Off = keep the scanner background around the
+    # print (needed to measure skew/edges for deskew + trim).
+    P_SWCROP="${PHOTO_SWCROP:-true}"
     P_EXIF_DATE=""
     local spool="${PHOTO_SPOOL_DIR}"
 
@@ -244,6 +247,8 @@ run_photo_scan() {
         *) echo "Error: PHOTO_ROTATE '$P_ROTATE' must be 0, 90, 180 or 270"; exit 1 ;; esac
     case "$P_REPAIR" in true|false) ;;
         *) echo "Error: PHOTO_REPAIR_LINES '$P_REPAIR' must be true or false"; exit 1 ;; esac
+    case "$P_SWCROP" in true) P_SWCROP=yes ;; false) P_SWCROP=no ;;
+        *) echo "Error: PHOTO_SWCROP '$P_SWCROP' must be true or false"; exit 1 ;; esac
     case "$P_PRIMARY_FORMAT" in jpeg|tiff) ;;
         *) echo "Error: PHOTO_PRIMARY_FORMAT '$P_PRIMARY_FORMAT' must be jpeg or tiff"; exit 1 ;; esac
     [[ "$P_REPAIR_THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
@@ -276,7 +281,7 @@ run_photo_scan() {
         --page-height "$PAGE_HEIGHT_MM" \
         --swskip 0 \
         --swdespeck 0 \
-        --swcrop=yes \
+        --swcrop="$P_SWCROP" \
         --overscan "$P_OVERSCAN" \
         --bgcolor "$P_BGCOLOR" \
         --prepick On \

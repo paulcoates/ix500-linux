@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""ix500-immich-enhance - post-upload enhancements for scanned prints in Immich.
+
+Runs from ix500-immich-enhance.timer. For every asset in IMMICH_ALBUM
+("Scanned Photos") it hasn't handled yet:
+
+  Orientation. Works out which way is up and applies it with Immich's
+  *non-destructive* rotate edit (PUT /api/assets/{id}/edits): nothing is
+  re-uploaded, the file is untouched, and anyone can undo or change it in
+  Immich's editor. Assets someone has already edited are left alone.
+
+  Which-way-is-up needs to recognise content: no pixel statistic reliably
+  says "upside down". Family prints are mostly people, and faces are only
+  detected confidently when upright, so the asset's preview is run through
+  OpenCV's YuNet face detector at 0/90/180/270 degrees and the rotation with
+  clearly the strongest upright faces (eyes above mouth) wins. A print with
+  no confident faces, or no clear winner, is not rotated but tagged
+  IMMICH_ROTATION_TAG ("check-rotation") for a person to look at.
+
+Handled assets are recorded in PHOTO_SPOOL_DIR/.enhance-state.json; delete
+an entry (or the file) to have it re-evaluated. --dry-run reports without
+touching Immich; --image FILE just prints the decision for a local image.
+
+Environment: IMMICH_URL, IMMICH_API_KEY, PHOTO_SPOOL_DIR (required);
+IMMICH_ALBUM (default "Scanned Photos"); IMMICH_ROTATION_TAG (default
+"check-rotation"); YUNET_MODEL (default /usr/local/share/ix500-linux/
+face_detection_yunet_2023mar.onnx — from github.com/opencv/opencv_zoo,
+sha256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4).
+"""
+import argparse
+import fcntl
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+import cv2
+import numpy as np
+
+URL = os.environ.get("IMMICH_URL", "").rstrip("/")
+KEY = os.environ.get("IMMICH_API_KEY", "")
+SPOOL = os.environ.get("PHOTO_SPOOL_DIR", "")
+ALBUM = os.environ.get("IMMICH_ALBUM", "Scanned Photos")
+ROTATION_TAG = os.environ.get("IMMICH_ROTATION_TAG", "check-rotation")
+MODEL = os.environ.get("YUNET_MODEL", "/usr/local/share/ix500-linux/face_detection_yunet_2023mar.onnx")
+
+FACE_MIN_CONF = 0.75     # per-face confidence to count at all
+DECIDE_MIN = 0.6         # best orientation's lead over the weakest one
+DECIDE_RATIO = 2.0       # ...and over the runner-up's lead, by this factor
+ROTATE_CW = {0: None, 90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
+             270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Orientation
+# --------------------------------------------------------------------------
+def upright_face_score(img, detector):
+    h, w = img.shape[:2]
+    detector.setInputSize((w, h))
+    _, faces = detector.detect(img)
+    score, n = 0.0, 0
+    for f in faces if faces is not None else []:
+        conf = float(f[14])
+        # landmarks: right eye (4,5), left eye (6,7), nose (8,9),
+        # right mouth corner (10,11), left mouth corner (12,13)
+        # Upright means level eyes (more horizontal than vertical apart) with
+        # the mouth clearly below them. YuNet still finds some faces at 90°
+        # or 180°, but their landmarks then fail this check.
+        eye_dx, eye_dy = abs(f[6] - f[4]), abs(f[7] - f[5])
+        drop = (f[11] + f[13]) / 2 - (f[5] + f[7]) / 2
+        upright = eye_dx > 1.5 * eye_dy and drop > 0.5 * eye_dx
+        if conf >= FACE_MIN_CONF and upright:
+            score += conf
+            n += 1
+    return score, n
+
+
+def decide_rotation(img, detector):
+    """Return (clockwise angle that makes the image upright or None, detail)."""
+    scores = {}
+    for angle, code in ROTATE_CW.items():
+        rot = img if code is None else cv2.rotate(img, code)
+        scores[angle] = upright_face_score(rot, detector)
+    # YuNet is partly rotation-tolerant: a clear face is often still found
+    # (less confidently) at 90/180/270, with landmarks placed as if upright.
+    # So score each orientation by its lead over the weakest one — a face
+    # found at every rotation cancels out; only faces that appear in one
+    # orientation and not the others count as evidence.
+    floor = min(sc for sc, _ in scores.values())
+    lead = {a: sc - floor for a, (sc, _) in scores.items()}
+    ranked = sorted(lead.items(), key=lambda kv: -kv[1])
+    (best, s1), (_, s2) = ranked[0], ranked[1]
+    detail = " ".join(f"{a}°:{sc:.2f}/{n}" for a, (sc, n) in scores.items())
+    if s1 < DECIDE_MIN:
+        return None, f"no confident upright face ({detail})"
+    if s2 > 0 and s1 < DECIDE_RATIO * s2:
+        return None, f"ambiguous ({detail})"
+    return best, detail
+
+
+def load_detector():
+    return cv2.FaceDetectorYN.create(MODEL, "", (320, 320), FACE_MIN_CONF, 0.3, 5000)
+
+
+# --------------------------------------------------------------------------
+# Immich
+# --------------------------------------------------------------------------
+def api(method, path, body=None, raw=False):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(URL + path, data=data, method=method,
+                                 headers={"x-api-key": KEY, "Accept": "*/*",
+                                          **({"Content-Type": "application/json"} if data else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            payload = r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{method} {path}: HTTP {e.code} {e.read()[:300]!r}") from None
+    if raw:
+        return payload
+    return json.loads(payload) if payload else None
+
+
+def album_asset_ids():
+    album = next((a for a in api("GET", "/api/albums") or [] if a.get("albumName") == ALBUM), None)
+    if album is None:
+        return []
+    ids, page = [], 1
+    while page:
+        res = api("POST", "/api/search/metadata", {"albumIds": [album["id"]], "page": page, "size": 250})
+        ids += [a["id"] for a in res["assets"]["items"]]
+        page = res["assets"].get("nextPage")
+        page = int(page) if page else None
+    return ids
+
+
+def tag_id(name):
+    for t in api("GET", "/api/tags") or []:
+        if t.get("value") == name:
+            return t["id"]
+    return api("POST", "/api/tags", {"name": name})["id"]
+
+
+def preview(asset_id):
+    data = api("GET", f"/api/assets/{asset_id}/thumbnail?size=preview&edited=false", raw=True)
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("preview not decodable (not generated yet?)")
+    return img
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--image", help="just print the orientation decision for a local image")
+    args = ap.parse_args()
+    detector = load_detector()
+
+    if args.image:
+        img = cv2.imread(args.image, cv2.IMREAD_COLOR)
+        h, w = img.shape[:2]
+        scale = 1440 / max(h, w)                     # match Immich's preview size
+        if scale < 1:
+            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        angle, detail = decide_rotation(img, detector)
+        print(f"{args.image}: rotate {angle if angle is not None else 'undecided'} — {detail}")
+        return 0
+
+    if not (URL and KEY and SPOOL):
+        log("IMMICH_URL, IMMICH_API_KEY and PHOTO_SPOOL_DIR must be set")
+        return 1
+    lock = open(os.path.join(SPOOL, ".enhance.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    state_path = os.path.join(SPOOL, ".enhance-state.json")
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+
+    rc = 0
+    for aid in album_asset_ids():
+        if aid in state:
+            continue
+        try:
+            asset = api("GET", f"/api/assets/{aid}")
+            name = asset.get("originalFileName", aid)
+            if asset.get("isEdited"):
+                state[aid] = {"result": "skipped: already edited"}
+                log(f"{name}: already edited in Immich, leaving it alone")
+            else:
+                angle, detail = decide_rotation(preview(aid), detector)
+                if angle is None:
+                    if not args.dry_run:
+                        api("PUT", f"/api/tags/{tag_id(ROTATION_TAG)}/assets", {"ids": [aid]})
+                    state[aid] = {"result": f"tagged {ROTATION_TAG}", "detail": detail}
+                    log(f"{name}: not rotated, tagged '{ROTATION_TAG}' — {detail}")
+                elif angle == 0:
+                    state[aid] = {"result": "upright", "detail": detail}
+                    log(f"{name}: already upright — {detail}")
+                else:
+                    if not args.dry_run:
+                        api("PUT", f"/api/assets/{aid}/edits",
+                            {"edits": [{"action": "rotate", "parameters": {"angle": angle}}]})
+                    state[aid] = {"result": f"rotated {angle} cw", "detail": detail}
+                    log(f"{name}: rotated {angle}° clockwise — {detail}")
+        except Exception as e:                       # noqa: BLE001 — retry next run
+            log(f"{aid}: ERROR {e} (will retry)")
+            rc = 1
+            continue
+        if not args.dry_run:
+            tmp = state_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(state, f, indent=1)
+            os.replace(tmp, state_path)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

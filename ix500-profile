@@ -23,6 +23,7 @@
 #   PHOTO_REPAIR_LINES       true | false — repair fixed sensor lines (default: true)
 #   PHOTO_REPAIR_THRESHOLD   line detection threshold, 0-255 levels (default: 3)
 #   PHOTO_PRIMARY_FORMAT     jpeg | tiff — the repaired, on-top version (default: jpeg)
+#   PHOTO_SWCROP             true | false — scanner auto-crop (default: true)
 #   KEEP_RAW                 true | false — keep raw scanner TIFFs in /var/tmp
 #   KEEP_RAW_COUNT           how many raw scans to keep      (default: 3)
 
@@ -31,7 +32,7 @@ set -e
 PROFILE_FILE="${PROFILE_FILE:-/var/lib/ix500-linux/profile.env}"
 KEYS=(PROFILE PHOTO_BATCH PHOTO_DATE PHOTO_ROTATE PHOTO_RESOLUTION PHOTO_SOURCE
       PHOTO_BGCOLOR PHOTO_OVERSCAN PHOTO_BACK_BLANK_STDDEV PHOTO_REPAIR_LINES
-      PHOTO_REPAIR_THRESHOLD PHOTO_PRIMARY_FORMAT KEEP_RAW KEEP_RAW_COUNT)
+      PHOTO_REPAIR_THRESHOLD PHOTO_PRIMARY_FORMAT PHOTO_SWCROP KEEP_RAW KEEP_RAW_COUNT)
 
 usage() {
     sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -57,7 +58,7 @@ check_value() {
         PHOTO_OVERSCAN)   [[ "$v" =~ ^(Default|On|Off)$ ]] ;;
         PHOTO_DATE)       [[ "$v" =~ ^[0-9]{4}([-:][0-9]{2}([-:][0-9]{2})?)?$ ]] ;;
         PHOTO_BACK_BLANK_STDDEV) [[ "$v" =~ ^0?\.[0-9]+$ ]] ;;
-        KEEP_RAW|PHOTO_REPAIR_LINES) [[ "$v" =~ ^(true|false)$ ]] ;;
+        KEEP_RAW|PHOTO_REPAIR_LINES|PHOTO_SWCROP) [[ "$v" =~ ^(true|false)$ ]] ;;
         PHOTO_REPAIR_THRESHOLD) [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]] ;;
         PHOTO_PRIMARY_FORMAT) [[ "$v" =~ ^(jpeg|tiff)$ ]] ;;
         KEEP_RAW_COUNT)   [[ "$v" =~ ^[1-9][0-9]*$ ]] ;;
@@ -91,7 +92,7 @@ apply_assignments() {
 show() {
     local PROFILE="" PHOTO_BATCH="" PHOTO_DATE="" PHOTO_ROTATE="" PHOTO_RESOLUTION="" \
           PHOTO_SOURCE="" PHOTO_BGCOLOR="" PHOTO_OVERSCAN="" PHOTO_BACK_BLANK_STDDEV="" \
-          PHOTO_REPAIR_LINES="" PHOTO_REPAIR_THRESHOLD="" PHOTO_PRIMARY_FORMAT="" \
+          PHOTO_REPAIR_LINES="" PHOTO_REPAIR_THRESHOLD="" PHOTO_PRIMARY_FORMAT="" PHOTO_SWCROP="" \
           KEEP_RAW="" KEEP_RAW_COUNT=""
     # shellcheck source=/dev/null
     [ -r "$PROFILE_FILE" ] && . "$PROFILE_FILE"
@@ -107,6 +108,7 @@ show() {
         echo "  PHOTO_BACK_BLANK_STDDEV = ${PHOTO_BACK_BLANK_STDDEV:-<off>}"
         echo "  PHOTO_REPAIR_LINES      = ${PHOTO_REPAIR_LINES:-true} (threshold ${PHOTO_REPAIR_THRESHOLD:-3})"
         echo "  PHOTO_PRIMARY_FORMAT    = ${PHOTO_PRIMARY_FORMAT:-jpeg}"
+        echo "  PHOTO_SWCROP            = ${PHOTO_SWCROP:-true}"
         echo "  KEEP_RAW                = ${KEEP_RAW:-false} (count ${KEEP_RAW_COUNT:-3})"
     fi
 }
