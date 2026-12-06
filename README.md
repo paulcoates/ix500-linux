@@ -32,7 +32,7 @@ Without Paperless configured, scans are processed locally with ocrmypdf (Dutch +
 - **Ghostscript** (`gs`) - concatenates the per-page PDFs into one document
 - **bc** - floating point math for color detection
 - **exiftool** - photo profile only: writes make/model/date EXIF tags
-- **python3** with **numpy** + **Pillow** - photo profile only: `repair-lines`, `ix500-immich-upload`
+- **python3** with **numpy** + **Pillow** - `repair-lines` (both profiles; set `DOC_REPAIR_LINES=false` to scan documents without it) and `ix500-immich-upload`
 - **libnotify** (`notify-send`), **xdg-utils** (`xdg-open`), **xdg-terminal-exec** - desktop notifications
 
 Local mode only:
@@ -164,6 +164,9 @@ because the print's own vertical edges otherwise look exactly like lines. No cal
 needed, so it doesn't matter where the auto-crop puts the print. The
 untouched capture is always kept as the original.
 
+Documents use the same repair in **template mode** (see
+[Document sensor-line repair](#document-sensor-line-repair)).
+
 Feed prints **top edge first**, picture facing the same way as a document.
 They then come out upright with no rotation, portrait or landscape. Only
 prints wider than the feeder (~21cm) need to go in sideways with
@@ -225,7 +228,9 @@ Settings are stored in `~/.config/environment.d/scanner.conf` (managed by `just 
 | `PAPERLESS_CONSUME_DIR` | Path to Paperless consume folder (folder mode) |
 | `TMPDIR` | Scratch dir for page TIFFs (default `/var/tmp`) — see [Scratch space](#scratch-space) |
 | `PROFILE` | `document` (default) or `photo`. Normally set via `ix500-profile`, see [Profiles](#profiles) |
-| `PHOTO_*`, `KEEP_RAW` | Photo profile settings, see [Photo profile](#photo-profile) |
+| `PHOTO_*` | Photo profile settings, see [Photo profile](#photo-profile) |
+| `DOC_REPAIR_LINES`, `DOC_REPAIR_THRESHOLD`, `SENSOR_LINES_FRONT`, `SENSOR_LINES_BACK` | Document line repair, see [Document sensor-line repair](#document-sensor-line-repair) |
+| `KEEP_RAW`, `KEEP_RAW_COUNT` | `true` keeps the raw scanimage TIFFs (either profile) in `$TMPDIR/ix500-raw-<ts>/` |
 
 ### Scratch space
 
@@ -291,6 +296,45 @@ don't guess a number.
 | `--prepick` | On | Pre-pick next page (faster) |
 | `--buffermode` | On | Faster processing |
 
+### Document sensor-line repair
+
+The scanner's fixed sensor lines (see "Sensor-line repair" under
+[Photo profile](#photo-profile)) mark documents too. They show as faint
+light or dark streaks through text and shaded areas. `scan` repairs each
+front page with `repair-lines --lines` before the background clean-up,
+because `-level` clips white paper and wipes out most of the evidence.
+
+Free detection doesn't work on documents. Table rules, form boxes and chart
+gridlines are narrow, full-height and systematic too. Tried on 106 real pages
+from Paperless, it flagged rules on most of them. Template mode only looks
+at known positions:
+
+- `SENSOR_LINES_FRONT` / `SENSOR_LINES_BACK` hold the line positions, in mm
+  from the page centre.
+- The lines sit at fixed places in the paper path, but the page lands a
+  millimetre or so off centre. So the whole pattern is slid as one, ±4mm,
+  to find each page's offset.
+- Evidence is each column's median darkening of plain paper against its
+  neighbours. Text barely moves a median. A printed rule is far darker
+  than any sensor line, so it's ignored (`--max-strength`).
+- A page is only touched when at least 2 of the lines are evident.
+
+On those 106 pages, template mode matched only front-side pages, at the
+expected positions. It matched no backs, and nothing on the chart- and
+table-heavy pages.
+
+| Setting | Default | |
+|---|---|---|
+| `DOC_REPAIR_LINES` | `true` | `false` skips the repair |
+| `DOC_REPAIR_THRESHOLD` | `1.5` | minimum evidence (levels of paper darkening) |
+| `SENSOR_LINES_FRONT` | `-56.0,-24.1,-21.8,-19.8,-11.4,27.5` | measured on this iX500 (photo and document scans agree) |
+| `SENSOR_LINES_BACK` | empty | the back sensor showed nothing that recurs |
+
+Set them in `scanner.conf` or with `ix500-profile set`. To re-measure after
+cleaning the glass (or on another scanner), scan with `KEEP_RAW=true` and run
+`repair-lines --dry-run` (free detection) on the kept front pages of a plain
+document. Lines that recur at the same mm on every page are the sensor's.
+
 ### OCR options (local mode only, in `scan`)
 
 | Option | Value | Purpose |
@@ -322,9 +366,10 @@ Pages with <10% color saturation are converted to grayscale automatically.
 
 1. **Button poll service** checks scanner button every 100ms
 2. **scanimage** captures duplex color TIFF pages
-3. **ImageMagick** cleans up each page, detects color vs grayscale, renders it to a one-page PDF; **Ghostscript** concatenates them (done per-page to bound memory use on large scans)
-4. Delivery: **Paperless API** upload, **Paperless folder** write, or local **ocrmypdf**
-5. **Clickable notification** confirms completion
+3. **repair-lines** removes the scanner's fixed sensor lines (front pages, template mode)
+4. **ImageMagick** cleans up each page, detects color vs grayscale, renders it to a one-page PDF; **Ghostscript** concatenates them (done per-page to bound memory use on large scans)
+5. Delivery: **Paperless API** upload, **Paperless folder** write, or local **ocrmypdf**
+6. **Clickable notification** confirms completion
 
 ## Tested on
 

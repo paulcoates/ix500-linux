@@ -134,6 +134,24 @@ assemble_pdf() {
     mv "$tmp" "$out"
 }
 
+# Optional (KEEP_RAW=true): keep the untouched scanimage TIFFs for comparing
+# settings and checking the line repair. Local disk, newest KEEP_RAW_COUNT
+# kept; skipped if it would leave under 1GB free.
+keep_raw_pages() {
+    [ "${KEEP_RAW:-false}" = true ] || return 0
+    local raw="$SCRATCH_BASE/ix500-raw-$TIMESTAMP" need_kb avail_kb
+    need_kb=$(du -sk "$WORKDIR" | awk '{print $1}')
+    avail_kb=$(df -Pk "$SCRATCH_BASE" | awk 'NR==2 {print $4}')
+    if (( avail_kb > need_kb + 1048576 )); then
+        mkdir -p "$raw"
+        cp -p "$@" "$raw/"
+        ls -dt "$SCRATCH_BASE"/ix500-raw-* 2>/dev/null | tail -n +$(( ${KEEP_RAW_COUNT:-3} + 1 )) | xargs -r rm -rf
+        echo "Raw scanner TIFFs kept at: $raw"
+    else
+        echo "WARNING: not keeping raw TIFFs — only $((avail_kb / 1024))MB free on $SCRATCH_BASE"
+    fi
+}
+
 # Echo scanimage's captured output, minus the fujitsu backend's debug
 # chatter at SANE_DEBUG_FUJITSU=5: the swskip decision lines (summarised as
 # a WARNING below instead) and `read_from_buffer: nothing to do`, which the
@@ -300,22 +318,7 @@ run_photo_scan() {
     fi
     echo "Scanned ${#pages[@]} page-side(s)"
 
-    # Optional: keep the untouched scanimage TIFFs for comparing settings
-    # (cleaning, carrier sleeve vs direct feed, bgcolor...). Local disk, newest
-    # KEEP_RAW_COUNT kept; skipped if it would leave under 1GB free.
-    if [ "${KEEP_RAW:-false}" = true ]; then
-        local raw="$SCRATCH_BASE/ix500-raw-$TIMESTAMP" need_kb avail_kb
-        need_kb=$(du -sk "$WORKDIR" | awk '{print $1}')
-        avail_kb=$(df -Pk "$SCRATCH_BASE" | awk 'NR==2 {print $4}')
-        if (( avail_kb > need_kb + 1048576 )); then
-            mkdir -p "$raw"
-            cp -p "${pages[@]}" "$raw/"
-            ls -dt "$SCRATCH_BASE"/ix500-raw-* 2>/dev/null | tail -n +$(( ${KEEP_RAW_COUNT:-3} + 1 )) | xargs -r rm -rf
-            echo "Raw scanner TIFFs kept at: $raw"
-        else
-            echo "WARNING: not keeping raw TIFFs — only $((avail_kb / 1024))MB free on $SCRATCH_BASE"
-        fi
-    fi
+    keep_raw_pages "${pages[@]}"
 
     # Numbering continues per batch across button presses. Uploaded jobs are
     # deleted from the spool, so the high-water mark lives in .counter.
@@ -502,6 +505,53 @@ fi
 echo "Scanned $PAGECOUNT page(s)"
 if [ "${DISCARD_COUNT:-0}" -gt 0 ]; then
     echo "WARNING: $DISCARD_COUNT page-side(s) discarded as blank by the scanner driver (swskip=${SWSKIP}%) — check nothing wanted was dropped"
+fi
+
+keep_raw_pages "$WORKDIR"/page-*.tiff
+
+# Repair the scanner's fixed sensor lines (see repair-lines). Must run on
+# the raw pages, before the background clean-up below clips paper to white
+# and wipes out most of the evidence. Documents use template mode: only the
+# known line positions (SENSOR_LINES_FRONT/BACK, mm from the page centre)
+# are ever touched, because free detection mistakes table rules and chart
+# gridlines for sensor lines. In a duplex batch odd pages are read by the
+# front sensor and even pages by the back one. (With SWSKIP>0 a dropped
+# blank side shifts that parity; the pattern match then just finds nothing
+# on the mismatched pages.)
+DOC_REPAIR_LINES="${DOC_REPAIR_LINES:-true}"
+DOC_REPAIR_THRESHOLD="${DOC_REPAIR_THRESHOLD:-1.5}"
+SENSOR_LINES_FRONT="${SENSOR_LINES_FRONT--56.0,-24.1,-21.8,-19.8,-11.4,27.5}"
+SENSOR_LINES_BACK="${SENSOR_LINES_BACK-}"
+
+repair_doc_page() {
+    local page="$1" lines="$2" out
+    if out=$("$SCRIPT_DIR/repair-lines" --dpi 300 --threshold "$DOC_REPAIR_THRESHOLD" \
+                 --lines="$lines" "$page" "$page.rep.tiff" 2>&1) \
+       && mv "$page.rep.tiff" "$page"; then
+        echo "$out" | sed -n 's/^Repaired \([0-9]*\) column.*/\1/p' > "$page.repaired"
+    else
+        rm -f "$page.rep.tiff"
+        echo "WARNING: line repair failed on $(basename "$page"), kept it unrepaired: $(echo "$out" | tail -1)"
+    fi
+    echo "$out" | grep -E "pattern matched|pass [0-9]: x=" | sed "s|^ *|  $(basename "$page"): |"
+}
+
+if [ "$DOC_REPAIR_LINES" = true ]; then
+    echo "Repairing sensor lines..."
+    jobs_max=$(nproc 2>/dev/null || echo 2)
+    n=0
+    for tiff in "$WORKDIR"/page-*.tiff; do
+        n=$((n + 1))
+        if [ $((n % 2)) -eq 1 ]; then lines="$SENSOR_LINES_FRONT"; else lines="$SENSOR_LINES_BACK"; fi
+        [ -n "$lines" ] || continue
+        while [ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]; do wait -n || true; done
+        repair_doc_page "$tiff" "$lines" &
+    done
+    wait
+    rep_cols=$(cat "$WORKDIR"/page-*.tiff.repaired 2>/dev/null | awk '{s+=$1} END {print s+0}')
+    rep_pages=$(cat "$WORKDIR"/page-*.tiff.repaired 2>/dev/null | awk '$1>0 {n++} END {print n+0}')
+    rm -f "$WORKDIR"/page-*.tiff.repaired
+    echo "Repaired $rep_cols line column(s) on $rep_pages page(s)"
 fi
 
 # Clean up background — raw scanimage output has no exposure/white-balance
