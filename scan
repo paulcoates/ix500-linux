@@ -213,7 +213,7 @@ run_photo_scan() {
     P_BGCOLOR="${PHOTO_BGCOLOR:-Default}"
     P_OVERSCAN="${PHOTO_OVERSCAN:-On}"
     P_ROTATE="${PHOTO_ROTATE:-0}"
-    P_ALBUM="${PHOTO_BATCH:-$(date '+%Y-%m-%d')}"
+    P_ALBUM="${PHOTO_BATCH:-$(date '+%Y-%m-%d')}"   # batch label: spool dir + file names
     P_REPAIR="${PHOTO_REPAIR_LINES:-true}"
     P_REPAIR_THRESHOLD="${PHOTO_REPAIR_THRESHOLD:-3}"
     P_PRIMARY_FORMAT="${PHOTO_PRIMARY_FORMAT:-jpeg}"
@@ -256,8 +256,8 @@ run_photo_scan() {
         echo "Error: PHOTO_BACK_BLANK_STDDEV '$PHOTO_BACK_BLANK_STDDEV' must be a decimal like 0.02"
         exit 1
     fi
-    # The album keeps the batch name as typed; the batch *directory* and file
-    # names get a safe charset with no leading dot.
+    # The batch only names the spool dir and files (Immich album is fixed by
+    # the uploader's IMMICH_ALBUM); give it a safe charset, no leading dot.
     P_BATCH=$(printf '%s' "$P_ALBUM" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^\.*//')
     [ -n "$P_BATCH" ] || { echo "Error: PHOTO_BATCH is empty after sanitising"; exit 1; }
 
@@ -265,7 +265,7 @@ run_photo_scan() {
     mkdir -p "$batchdir"
 
     echo "Profile: photo"
-    echo "Scanning photos ($P_SOURCE, ${P_RES}dpi, rotate $P_ROTATE, album '$P_ALBUM')..."
+    echo "Scanning photos ($P_SOURCE, ${P_RES}dpi, rotate $P_ROTATE, batch '$P_BATCH')..."
     SCAN_LOG="$WORKDIR/.scanimage.log"
     SANE_DEBUG_FUJITSU=5 scanimage --device "$DEVICE" \
         --format=tiff \
@@ -400,7 +400,7 @@ PY
         systemctl start --no-block ix500-immich-upload.service 2>/dev/null || true
     fi
 
-    local summary="$prints print(s) queued for Immich album '$P_ALBUM', repaired $total_cols line column(s)"
+    local summary="$prints print(s) queued for Immich, repaired $total_cols line column(s)"
     [ "$parked" -gt 0 ] && summary="$summary, $parked blank back(s) parked"
     echo "Done: [photo] $summary"
 }

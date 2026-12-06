@@ -12,7 +12,7 @@
 #   ix500-profile unset KEY ...            back to the default for KEY
 #
 # Settings (photo profile; see "Photo profile" in the README):
-#   PHOTO_BATCH              Immich album for this batch     (default: today's date)
+#   PHOTO_BATCH              file-name prefix for this batch (default: today's date)
 #   PHOTO_DATE               YYYY | YYYY-MM | YYYY-MM-DD → EXIF DateTimeOriginal
 #   PHOTO_ROTATE             0 | 90 | 180 | 270              (default: 0)
 #   PHOTO_RESOLUTION         50-600                          (default: 600)
@@ -97,8 +97,8 @@ show() {
     [ -r "$PROFILE_FILE" ] && . "$PROFILE_FILE"
     echo "Profile: ${PROFILE:-document}    ($PROFILE_FILE)"
     if [ "${PROFILE:-document}" = photo ]; then
-        echo "  PHOTO_BATCH (album)     = ${PHOTO_BATCH:-<today: $(date '+%Y-%m-%d')>}"
-        echo "  PHOTO_DATE              = ${PHOTO_DATE:-<none — library uses file date>}"
+        echo "  PHOTO_BATCH             = ${PHOTO_BATCH:-<today: $(date '+%Y-%m-%d')>}"
+        echo "  PHOTO_DATE              = ${PHOTO_DATE:-<none — uploaded tagged date-is-wrong>}"
         echo "  PHOTO_ROTATE            = ${PHOTO_ROTATE:-0}"
         echo "  PHOTO_RESOLUTION        = ${PHOTO_RESOLUTION:-600}"
         echo "  PHOTO_SOURCE            = ${PHOTO_SOURCE:-ADF Duplex}"
