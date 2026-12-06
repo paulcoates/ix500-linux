@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""ix500-immich-upload - upload spooled photo-profile scans to Immich.
+
+Run by ix500-immich-upload.timer (every minute) and kicked by `scan` after
+each photo scan. For every job in PHOTO_SPOOL_DIR/<batch>/<batch>_NNNN/
+(written by `scan`, see job.json):
+
+  1. upload each file (primary, original, back) via POST /api/assets
+  2. verify Immich's stored checksum equals the local file's SHA-1 — the
+     spool copy is only ever deleted once Immich has *proven* it has the
+     exact bytes (the Paperless lesson: an "OK" from an upload API is not
+     the same as the file being safe)
+  3. stack them: primary on top, then original, then back
+  4. add them to the album named after the batch (created on first use)
+  5. delete the job from the spool
+
+Progress is recorded in the job's state.json after every step, so a crash,
+reboot or Immich outage just resumes where it left off — nothing is
+uploaded twice and nothing is deleted early. Failures are notified via
+Apprise, throttled to one alert per IMMICH_ALERT_INTERVAL minutes, plus a
+"recovered" message once uploads succeed again.
+
+Environment (from /etc/ix500-linux/scanner.env):
+  IMMICH_URL, IMMICH_API_KEY      required
+  PHOTO_SPOOL_DIR                 required
+  APPRISE_URLS                    optional notifications
+  IMMICH_DEVICE_ID                default: hostname
+  IMMICH_NOTIFY_SUCCESS           true to also notify each uploaded batch
+  IMMICH_ALERT_INTERVAL           minutes between failure alerts (default 30)
+"""
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+URL = os.environ.get("IMMICH_URL", "").rstrip("/")
+KEY = os.environ.get("IMMICH_API_KEY", "")
+SPOOL = os.environ.get("PHOTO_SPOOL_DIR", "")
+DEVICE = os.environ.get("IMMICH_DEVICE_ID") or socket.gethostname()
+ROLES = ("primary", "original", "back")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def notify(title, body):
+    urls = os.environ.get("APPRISE_URLS", "").split()
+    if urls:
+        subprocess.run(["apprise", "-t", title, "-b", body, *urls],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(URL + path, data=data, method=method,
+                                 headers={"x-api-key": KEY, "Accept": "application/json",
+                                          **({"Content-Type": "application/json"} if data else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{method} {path}: HTTP {e.code} {e.read()[:300]!r}") from None
+    return json.loads(raw) if raw else None
+
+
+def sha1_b64(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return base64.b64encode(h.digest()).decode()
+
+
+def upload(path, job, role, checksum):
+    # curl streams the file from disk (a TIFF master is ~20-60MB) rather
+    # than building the multipart body in memory.
+    when = job_timestamp(job)
+    cmd = ["curl", "-sS", "--fail-with-body", "-m", "600",
+           "-H", f"x-api-key: {KEY}", "-H", "Accept: application/json",
+           "-F", f"assetData=@{path};filename={os.path.basename(path)}",
+           "-F", f"deviceAssetId=ix500-{job['name']}-{role}-{checksum[:12]}",
+           "-F", f"deviceId={DEVICE}",
+           "-F", f"fileCreatedAt={when}", "-F", f"fileModifiedAt={when}",
+           f"{URL}/api/assets"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"upload {os.path.basename(path)}: curl rc={r.returncode} "
+                           f"{(r.stdout or r.stderr).strip()[:300]}")
+    res = json.loads(r.stdout)
+    if res.get("status") not in ("created", "duplicate"):
+        raise RuntimeError(f"upload {os.path.basename(path)}: unexpected response {res}")
+    return res["id"], res["status"]
+
+
+def job_timestamp(job):
+    # Immich prefers EXIF DateTimeOriginal (set from PHOTO_DATE) when present;
+    # this is only the fallback it records for the file itself.
+    if job.get("photo_date"):
+        d, t = job["photo_date"].split(" ")
+        return f"{d.replace(':', '-')}T{t}.000Z"
+    return job["scanned_at"]
+
+
+def save(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
+
+def album_id(batchdir, name):
+    cache = os.path.join(batchdir, ".album.json")
+    try:
+        with open(cache) as f:
+            aid = json.load(f)["id"]
+        api("GET", f"/api/albums/{aid}?withoutAssets=true")
+        return aid
+    except (OSError, KeyError, ValueError, RuntimeError):
+        pass
+    for a in api("GET", "/api/albums") or []:
+        if a.get("albumName") == name:
+            aid = a["id"]
+            break
+    else:
+        aid = api("POST", "/api/albums", {"albumName": name})["id"]
+        log(f"created album '{name}'")
+    save(cache, {"id": aid, "name": name})
+    return aid
+
+
+def process(jobdir):
+    batchdir = os.path.dirname(jobdir)
+    with open(os.path.join(jobdir, "job.json")) as f:
+        job = json.load(f)
+    state_path = os.path.join(jobdir, "state.json")
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {"assets": {}}
+
+    ids = []
+    for role in ROLES:
+        fname = job["files"].get(role)
+        if not fname:
+            continue
+        if role not in state["assets"]:
+            path = os.path.join(jobdir, fname)
+            local = sha1_b64(path)
+            aid, status = upload(path, job, role, local)
+            remote = api("GET", f"/api/assets/{aid}").get("checksum")
+            if remote != local:
+                raise RuntimeError(f"{fname}: checksum mismatch after upload "
+                                   f"(local {local}, Immich {remote}) — keeping spool copy")
+            state["assets"][role] = aid
+            save(state_path, state)
+            log(f"  {fname}: {status} {aid} (checksum verified)")
+        ids.append(state["assets"][role])
+
+    if len(ids) > 1 and not state.get("stack"):
+        state["stack"] = api("POST", "/api/stacks", {"assetIds": ids})["id"]
+        save(state_path, state)
+    if not state.get("album"):
+        aid = album_id(batchdir, job["album"])
+        api("PUT", f"/api/albums/{aid}/assets", {"ids": ids})
+        state["album"] = aid
+        save(state_path, state)
+
+    shutil.rmtree(jobdir)
+    log(f"uploaded {job['name']} → album '{job['album']}' ({len(ids)} file(s), stacked)")
+    return job["album"]
+
+
+def pending_jobs():
+    for b in sorted(os.listdir(SPOOL)):
+        bd = os.path.join(SPOOL, b)
+        if b.startswith(".") or not os.path.isdir(bd):
+            continue
+        for j in sorted(os.listdir(bd)):
+            jd = os.path.join(bd, j)
+            if not j.startswith(".") and os.path.isfile(os.path.join(jd, "job.json")):
+                yield jd
+
+
+def alert_state(update=None):
+    p = os.path.join(SPOOL, ".upload-alert.json")
+    if update is None:
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+    save(p, update)
+
+
+def main():
+    if not (URL and KEY and SPOOL):
+        log("IMMICH_URL, IMMICH_API_KEY and PHOTO_SPOOL_DIR must be set")
+        return 1
+    if not os.path.isdir(SPOOL):
+        log(f"spool {SPOOL} missing")
+        return 1
+    lock = open(os.path.join(SPOOL, ".upload.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0                                      # another run is busy
+
+    done, albums, error = 0, {}, None
+    for jd in pending_jobs():
+        try:
+            album = process(jd)
+            done += 1
+            albums[album] = albums.get(album, 0) + 1
+        except Exception as e:                        # noqa: BLE001 — report, keep the job
+            error = f"{os.path.basename(jd)}: {e}"
+            log(f"ERROR {error}")
+            break                                     # likely Immich-wide; retry next run
+
+    alerts = alert_state()
+    if error:
+        interval = 60 * int(os.environ.get("IMMICH_ALERT_INTERVAL", "30"))
+        if time.time() - alerts.get("last_alert", 0) > interval:
+            left = sum(1 for _ in pending_jobs())
+            notify("Immich upload failing",
+                   f"{error}\n{left} print(s) waiting in the scanner spool — they will retry automatically.")
+            alerts["last_alert"] = time.time()
+        alerts["failing"] = True
+        alert_state(alerts)
+        return 1
+    if alerts.get("failing"):
+        notify("Immich upload recovered", f"Uploaded {done} print(s) after earlier failures.")
+        alert_state({})
+    if done and os.environ.get("IMMICH_NOTIFY_SUCCESS", "false") == "true":
+        notify("Photos uploaded", "\n".join(f"{n} print(s) → album '{a}'" for a, n in albums.items()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""repair-lines - remove fixed vertical sensor lines from an ADF scan.
+
+usage: repair-lines IN.tiff OUT.tiff [--threshold N] [--max-width N]
+
+A sheet-fed scanner reads every page through the same fixed line of sensor
+pixels, so a scratch, film or speck on the glass marks the *same columns*
+of every image, top to bottom. On this iX500 the defect doesn't just add
+or remove light: the affected columns lose contrast (pulled toward grey) —
+lighter than their neighbours on dark photos, darker on white paper. So
+the repair models each bad column as `observed = a * true + b` against its
+neighbours and inverts that, which keeps the real image detail inside the
+column instead of blurring it out.
+
+Detection (no per-scanner calibration needed, so it doesn't care where the
+auto-crop put the print): rows are averaged in blocks to suppress texture,
+then for every column the deviation from its neighbours (5px either side)
+is regressed against brightness. A column with a large *systematic*
+deviation along its whole height (vs. the local baseline of the columns
+around it) is a sensor line; ordinary photo content doesn't hold a
+brightness-correlated offset over a narrow, full-height strip. Groups wider
+than --max-width are left alone (more likely real image structure).
+
+Prints one line per repaired group and a final `Repaired N column(s)`;
+writes OUT even when nothing needed repairing.
+"""
+import argparse
+import sys
+
+import numpy as np
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = None
+BLOCK = 8          # rows averaged per block (texture suppression)
+REF = 5            # neighbour distance used for detection
+EDGE_FRAC = 0.02   # ignore columns within 2% of either image edge — the
+                   # print's own edge and any background sliver left by the
+                   # crop look exactly like a full-height line
+
+
+def block_means(img):
+    h = img.shape[0] - img.shape[0] % BLOCK
+    h0 = int(h * 0.03) // BLOCK * BLOCK
+    h1 = int(h * 0.97) // BLOCK * BLOCK
+    out = []
+    for start in range(h0, h1, BLOCK * 64):             # chunked: bound memory
+        chunk = img[start:min(start + BLOCK * 64, h1)].astype(np.float32)
+        out.append(chunk.reshape(-1, BLOCK, img.shape[1], img.shape[2]).mean(axis=1))
+    return np.concatenate(out, axis=0)                   # (blocks, W, 3)
+
+
+def systematic_score(g):
+    """Per-column RMS of the brightness-correlated deviation from neighbours."""
+    w = g.shape[1]
+    score = np.zeros(w, dtype=np.float32)
+    x = np.arange(REF, w - REF)
+    n = (g[:, x - REF] + g[:, x + REF]) / 2
+    e = g[:, x] - n
+    nm, em = n.mean(0), e.mean(0)
+    var = ((n - nm) ** 2).mean(0) + 1e-3
+    s = ((n - nm) * (e - em)).mean(0) / var
+    i = em - s * nm
+    fit = s * n + i
+    score[x] = np.sqrt((fit ** 2).mean(0))
+    return score
+
+
+def running_median(v, k=61):
+    pad = k // 2
+    p = np.pad(v, pad, mode="edge")
+    win = np.lib.stride_tricks.sliding_window_view(p, k)
+    return np.median(win, axis=1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("src")
+    ap.add_argument("dst")
+    ap.add_argument("--threshold", type=float, default=3.0,
+                    help="min systematic deviation (0-255 levels) above the local baseline")
+    ap.add_argument("--max-width", type=int, default=4,
+                    help="widest group of columns treated as a sensor line")
+    ap.add_argument("--passes", type=int, default=3, help="max detect+repair passes")
+    ap.add_argument("--dry-run", action="store_true", help="report only, don't write")
+    args = ap.parse_args()
+
+    im = Image.open(args.src)
+    info = {k: v for k, v in im.info.items() if k in ("dpi",)}
+    dpi = (info.get("dpi") or (600, 600))[0] or 600
+    img = np.asarray(im.convert("RGB")).copy()
+
+    # Several passes: closely spaced lines (this scanner has a cluster of
+    # them ~20mm left of centre) mask each other's reference columns, so the
+    # weaker ones only stand out once the strongest are fixed.
+    total = set()
+    for n in range(1, args.passes + 1):
+        fixed = repair_pass(img, args, dpi, n)
+        if not fixed:
+            break
+        total |= fixed
+    print(f"Repaired {len(total)} column(s)")
+
+    if not args.dry_run:
+        Image.fromarray(img).save(args.dst, format="TIFF", compression="tiff_deflate", **info)
+    return 0
+
+
+def detect(blocks, args, w):
+    gray = blocks @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    score = systematic_score(gray)
+    half = gray.shape[0] // 2
+    # A sensor line runs the full height: require it in the top *and* the
+    # bottom half independently, which rejects most picture features.
+    score_both = np.minimum(systematic_score(gray[:half]), systematic_score(gray[half:]))
+    base = running_median(score)
+    mad = running_median(np.abs(score - base)) + 0.25
+    cand = (score_both > base + args.threshold) & (score_both > base + 6 * mad)
+    edge = max(48, int(w * EDGE_FRAC))
+    cand[:edge] = False
+    cand[w - edge:] = False
+
+    # A line at x also shows up, weaker and mirrored, at x±REF (those
+    # columns' reference includes the bad column). Keep only local maxima,
+    # then grow each peak over adjacent columns that are nearly as strong.
+    groups = []
+    for x in np.flatnonzero(cand):
+        lo, hi = max(0, x - REF - 1), min(w, x + REF + 2)
+        if score[x] < score[lo:hi].max():
+            continue
+        x0 = x1 = x
+        while x0 - 1 >= 0 and score[x0 - 1] > 0.6 * score[x] and x1 - x0 + 1 < args.max_width + 1:
+            x0 -= 1
+        while x1 + 1 < w and score[x1 + 1] > 0.6 * score[x] and x1 - x0 + 1 < args.max_width + 1:
+            x1 += 1
+        if groups and x0 <= groups[-1][1] + 1:
+            groups[-1] = (groups[-1][0], max(groups[-1][1], x1))
+        else:
+            groups.append((x0, x1))
+    return groups, score
+
+
+def repair_pass(img, args, dpi, n):
+    """Detect and repair in place; returns the set of columns changed."""
+    w = img.shape[1]
+    blocks = block_means(img)
+    groups, score = detect(blocks, args, w)
+    changed = set()
+    for x0, x1 in groups:
+        width = x1 - x0 + 1
+        if width > args.max_width:
+            print(f"  pass {n}: skipped x={x0}-{x1} (width {width} > {args.max_width}, likely image content)")
+            continue
+        # Also try the column either side (often partly affected); the
+        # "ok" branch below leaves them untouched if they're actually fine.
+        x0, x1 = x0 - 1, x1 + 1
+        xl, xr = x0 - 2, x1 + 2
+        notes = []
+        for x in range(x0, x1 + 1):
+            t = (x - xl) / (xr - xl)
+            for c in range(3):
+                n_b = (1 - t) * blocks[:, xl, c] + t * blocks[:, xr, c]
+                v_b = blocks[:, x, c]
+                nm, vm = n_b.mean(), v_b.mean()
+                var = ((n_b - nm) ** 2).mean()
+                a = ((n_b - nm) * (v_b - vm)).mean() / var if var > 1.0 else 1.0
+                b = vm - a * nm
+                col = img[:, x, c].astype(np.float32)
+                if abs(a - 1) < 0.02 and abs(b) < 2:
+                    method = "ok"                        # already matches its neighbours
+                    newcol = None
+                elif 0.5 <= a <= 1.5:
+                    method = "fit"
+                    newcol = (col - b) / a
+                else:                                   # fit unusable: interpolate from neighbours
+                    method = "interp"
+                    newcol = (1 - t) * img[:, xl, c].astype(np.float32) + t * img[:, xr, c]
+                if newcol is not None:
+                    img[:, x, c] = np.clip(np.rint(newcol), 0, 255).astype(np.uint8)
+                    changed.add(x)
+                if c == 1:
+                    notes.append(f"{method} a={a:.2f} b={b:+.0f}")
+        mm = (((x0 + x1) / 2) - w / 2) / dpi * 25.4
+        print(f"  pass {n}: x={x0}-{x1} ({mm:+.1f}mm from centre) strength={score[x0+1:x1].max():.1f} "
+              f"[{'; '.join(notes)}]")
+    return changed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

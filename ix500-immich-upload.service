@@ -1,0 +1,9 @@
+[Unit]
+Description=Upload spooled ix500 photo scans to Immich
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/ix500-linux/scanner.env
+ExecStart=/opt/ix500-linux/ix500-immich-upload

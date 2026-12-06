@@ -18,9 +18,9 @@
 #
 # Two profiles, chosen per scan by PROFILE (see "Profiles" in the README):
 #   document (default): everything above — PDF tuned for text documents
-#   photo:              600dpi lossless TIFF per print, no clean-up, written
-#                       to PHOTO_OUTPUT_DIR/<batch>/ (e.g. an Immich external
-#                       library) — see run_photo_scan below
+#   photo:              600dpi, no clean-up, sensor lines repaired; queued
+#                       in PHOTO_SPOOL_DIR for ix500-immich-upload — see
+#                       run_photo_scan below
 
 set -e
 
@@ -29,6 +29,8 @@ set -e
 # document and photo scanning (or changing the photo batch name/date/
 # rotation) takes effect on the next button press without restarting
 # scan-button. Values in it override the service environment.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
 PROFILE_FILE="${PROFILE_FILE:-/var/lib/ix500-linux/profile.env}"
 # shellcheck source=/dev/null
 [ -r "$PROFILE_FILE" ] && . "$PROFILE_FILE"
@@ -144,25 +146,30 @@ show_scan_log() {
 # ---------------------------------------------------------------------------
 # Photo profile
 # ---------------------------------------------------------------------------
-# Archival capture of photo prints, for a photo library (Immich etc.) rather
-# than Paperless. Deliberately does *none* of the document clean-up below,
+# Archival capture of photo prints for a photo library (Immich), not
+# Paperless. Deliberately does *none* of the document clean-up below,
 # because each of those steps destroys something a photo needs:
 #   -level 0%,90%     clips highlights (white fur, skies, faces) to pure white
 #   --swdespeck 2     removes fine detail/film grain as "dust"
 #   COLOR_DETECT      turns sepia/toned black-and-white prints into flat gray
 #   JPEG q75 PDF      lossy, 4:2:0 chroma, nothing to restore from later
-# Instead: 600dpi (the iX500's optical maximum), the raw capture untouched
-# apart from an optional lossless rotation, saved as a deflate-compressed
-# TIFF master. Colour restoration etc. belongs in a photo editor, working
-# from that master.
 #
-# Duplex by default: the back of a print often carries a handwritten date or
-# names. Backs go to <batch>/backs/NNNN-back.jpg (paired by number with the
-# front's <batch>/NNNN.tif) so a photo library can exclude them with a
-# `**/backs/**` pattern. Nothing is ever discarded: --swskip is forced off,
-# and the optional PHOTO_BACK_BLANK_STDDEV only *moves* near-blank backs to
-# backs/blank/. Every back's measured stddev is logged so that threshold can
-# be set from real data instead of guessed.
+# Per print (one sheet through the ADF) it produces a *job* of up to three
+# files, which `ix500-immich-upload` later uploads and stacks in Immich:
+#   <batch>_NNNN.jpg            primary: sensor lines repaired (repair-lines),
+#                               JPEG q95 4:4:4 (or TIFF, PHOTO_PRIMARY_FORMAT)
+#   <batch>_NNNN_original.tif   the untouched 600dpi capture, lossless TIFF
+#   <batch>_NNNN_back.jpg       the back of the print (duplex) — backs often
+#                               carry a handwritten date or names
+# Only rotation (lossless) and EXIF tags are applied to the original.
+#
+# Jobs are written to PHOTO_SPOOL_DIR/<batch>/<batch>_NNNN/ via a dotted
+# temp dir + rename, so the uploader never sees a half-written job. The
+# button press finishes when the job is spooled — it never waits on Immich.
+# Nothing is discarded: --swskip is forced off, and the optional
+# PHOTO_BACK_BLANK_STDDEV only *parks* near-blank backs in
+# <batch>/blank-backs/ (kept, not uploaded). Every back's measured stddev is
+# logged so that threshold can be set from real data, not guessed.
 
 # "1995" / "1995-12" / "1995:12:01" -> "1995:12:01 00:00:00" (EXIF format).
 # Missing month/day default to 01, so a year-only date still sorts into the
@@ -177,35 +184,28 @@ normalise_photo_date() {
     echo "$y:$m:$dd 00:00:00"
 }
 
-# Convert one raw scanimage page into its delivered form and move it into
-# place. All conversion + exiftool work happens in WORKDIR (local disk, real
-# file extension so exiftool knows the format); the result is copied to the
-# destination under a dotted name with no image extension, then renamed —
-# a photo library scanning the folder never sees a partial file.
-write_photo_file() {
-    local src="$1" dst="$2" kind="$3" out
+# Render one page into a job file: lossless rotation, encode, EXIF tags.
+# No ImageDescription — Immich shows that as the photo's description, which
+# is better left free for the user's own notes.
+render_photo() {
+    local src="$1" dst="$2" kind="$3"
     local -a rot=() exif=()
     [ "$P_ROTATE" != 0 ] && rot=(-rotate "$P_ROTATE")
-    if [ "$kind" = tiff ]; then
-        out="$src.out.tif"
-        magick "$src" "${rot[@]}" -depth 8 -units PixelsPerInch -density "$P_RES" \
-            -compress Zip -define tiff:predictor=2 "$out"
-    else
-        out="$src.out.jpg"
-        magick "$src" "${rot[@]}" -units PixelsPerInch -density "$P_RES" \
-            -sampling-factor 4:4:4 -quality 90 "$out"
-    fi
-    exif=(-Make=Fujitsu "-Model=ScanSnap iX500" "-Software=ix500-linux scan (photo profile)"
-          "-ImageDescription=Scanned print, batch $P_BATCH")
+    case "$kind" in
+        tiff)   magick "$src" "${rot[@]}" -depth 8 -units PixelsPerInch -density "$P_RES" \
+                    -compress Zip -define tiff:predictor=2 "$dst" ;;
+        jpeg95) magick "$src" "${rot[@]}" -units PixelsPerInch -density "$P_RES" \
+                    -sampling-factor 4:4:4 -quality 95 "$dst" ;;
+        jpeg90) magick "$src" "${rot[@]}" -units PixelsPerInch -density "$P_RES" \
+                    -sampling-factor 4:4:4 -quality 90 "$dst" ;;
+    esac
+    exif=(-Make=Fujitsu "-Model=ScanSnap iX500" "-Software=ix500-linux scan (photo profile)")
     [ -n "$P_EXIF_DATE" ] && exif+=("-DateTimeOriginal=$P_EXIF_DATE" "-CreateDate=$P_EXIF_DATE")
-    exiftool -q -q -overwrite_original "${exif[@]}" "$out"
-    local partial
-    partial="$(dirname "$dst")/.$(basename "$dst").partial"
-    cp "$out" "$partial"
-    chmod 644 "$partial"
-    mv "$partial" "$dst"
-    rm -f "$out"
+    exiftool -q -q -overwrite_original "${exif[@]}" "$dst"
+    chmod 644 "$dst"
 }
+
+mb() { wc -c < "$1" | awk '{printf "%.1fMB", $1/1048576}'; }
 
 run_photo_scan() {
     P_RES="${PHOTO_RESOLUTION:-600}"
@@ -213,19 +213,23 @@ run_photo_scan() {
     P_BGCOLOR="${PHOTO_BGCOLOR:-Default}"
     P_OVERSCAN="${PHOTO_OVERSCAN:-On}"
     P_ROTATE="${PHOTO_ROTATE:-0}"
-    P_BATCH="${PHOTO_BATCH:-$(date '+%Y-%m-%d')}"
+    P_ALBUM="${PHOTO_BATCH:-$(date '+%Y-%m-%d')}"
+    P_REPAIR="${PHOTO_REPAIR_LINES:-true}"
+    P_REPAIR_THRESHOLD="${PHOTO_REPAIR_THRESHOLD:-3}"
+    P_PRIMARY_FORMAT="${PHOTO_PRIMARY_FORMAT:-jpeg}"
     P_EXIF_DATE=""
+    local spool="${PHOTO_SPOOL_DIR}"
 
     # Validate everything *before* the paper goes through the feeder.
-    if [ -z "$PHOTO_OUTPUT_DIR" ] || [ ! -d "$PHOTO_OUTPUT_DIR" ] || [ ! -w "$PHOTO_OUTPUT_DIR" ]; then
-        echo "Error: PHOTO_OUTPUT_DIR '${PHOTO_OUTPUT_DIR}' is not set or not a writable directory"
+    if [ -z "$spool" ] || [ ! -d "$spool" ] || [ ! -w "$spool" ]; then
+        echo "Error: PHOTO_SPOOL_DIR '${spool}' is not set or not a writable directory"
         exit 1
     fi
-    # On a container, the output dir is a bind mount; if the mount is ever
-    # missing, the mountpoint is just an empty dir on the (small) rootfs and
-    # photos would silently land there instead of in the library.
-    if [ "${PHOTO_OUTPUT_REQUIRE_MOUNT:-false}" = true ] && ! mountpoint -q "$PHOTO_OUTPUT_DIR"; then
-        echo "Error: PHOTO_OUTPUT_DIR '$PHOTO_OUTPUT_DIR' is not a mountpoint (PHOTO_OUTPUT_REQUIRE_MOUNT=true)"
+    # On a container the spool is a bind mount; if the mount is ever missing,
+    # the mountpoint is just an empty dir on the (small) rootfs and jobs
+    # would silently pile up there instead.
+    if [ "${PHOTO_SPOOL_REQUIRE_MOUNT:-false}" = true ] && ! mountpoint -q "$spool"; then
+        echo "Error: PHOTO_SPOOL_DIR '$spool' is not a mountpoint (PHOTO_SPOOL_REQUIRE_MOUNT=true)"
         exit 1
     fi
     [[ "$P_RES" =~ ^[0-9]+$ ]] && (( P_RES >= 50 && P_RES <= 600 )) \
@@ -238,6 +242,12 @@ run_photo_scan() {
         *) echo "Error: PHOTO_OVERSCAN '$P_OVERSCAN' must be Default, On or Off"; exit 1 ;; esac
     case "$P_ROTATE" in 0|90|180|270) ;;
         *) echo "Error: PHOTO_ROTATE '$P_ROTATE' must be 0, 90, 180 or 270"; exit 1 ;; esac
+    case "$P_REPAIR" in true|false) ;;
+        *) echo "Error: PHOTO_REPAIR_LINES '$P_REPAIR' must be true or false"; exit 1 ;; esac
+    case "$P_PRIMARY_FORMAT" in jpeg|tiff) ;;
+        *) echo "Error: PHOTO_PRIMARY_FORMAT '$P_PRIMARY_FORMAT' must be jpeg or tiff"; exit 1 ;; esac
+    [[ "$P_REPAIR_THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+        || { echo "Error: PHOTO_REPAIR_THRESHOLD '$P_REPAIR_THRESHOLD' must be a number"; exit 1; }
     if [ -n "$PHOTO_DATE" ]; then
         P_EXIF_DATE=$(normalise_photo_date "$PHOTO_DATE") \
             || { echo "Error: PHOTO_DATE '$PHOTO_DATE' must be YYYY, YYYY-MM or YYYY-MM-DD"; exit 1; }
@@ -246,15 +256,16 @@ run_photo_scan() {
         echo "Error: PHOTO_BACK_BLANK_STDDEV '$PHOTO_BACK_BLANK_STDDEV' must be a decimal like 0.02"
         exit 1
     fi
-    # Batch name becomes a directory: keep it to a safe charset, no leading dot.
-    P_BATCH=$(printf '%s' "$P_BATCH" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^\.*//')
+    # The album keeps the batch name as typed; the batch *directory* and file
+    # names get a safe charset with no leading dot.
+    P_BATCH=$(printf '%s' "$P_ALBUM" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^\.*//')
     [ -n "$P_BATCH" ] || { echo "Error: PHOTO_BATCH is empty after sanitising"; exit 1; }
 
-    local outdir="$PHOTO_OUTPUT_DIR/$P_BATCH"
-    mkdir -p "$outdir/backs"
+    local batchdir="$spool/$P_BATCH"
+    mkdir -p "$batchdir"
 
     echo "Profile: photo"
-    echo "Scanning photos ($P_SOURCE, ${P_RES}dpi, rotate $P_ROTATE, batch '$P_BATCH')..."
+    echo "Scanning photos ($P_SOURCE, ${P_RES}dpi, rotate $P_ROTATE, album '$P_ALBUM')..."
     SCAN_LOG="$WORKDIR/.scanimage.log"
     SANE_DEBUG_FUJITSU=5 scanimage --device "$DEVICE" \
         --format=tiff \
@@ -300,43 +311,98 @@ run_photo_scan() {
         fi
     fi
 
-    # Continue numbering from whatever this batch already holds, so several
-    # button presses (or a re-run after a failure) never overwrite a photo.
-    local last n
-    last=$(find "$outdir" -maxdepth 3 -type f \( -name '[0-9][0-9][0-9][0-9].tif' \
-             -o -name '[0-9][0-9][0-9][0-9]-back.jpg' \) 2>/dev/null \
-           | sed 's|.*/||' | cut -c1-4 | sort -n | tail -1)
-    n=$((10#${last:-0}))
+    # Numbering continues per batch across button presses. Uploaded jobs are
+    # deleted from the spool, so the high-water mark lives in .counter.
+    local n last_dir
+    n=$(cat "$batchdir/.counter" 2>/dev/null || echo 0)
+    last_dir=$(find "$batchdir" -mindepth 1 -maxdepth 1 -type d -name "${P_BATCH}_[0-9][0-9][0-9][0-9]" \
+                 | sed 's/.*_//' | sort -n | tail -1)
+    [ -n "$last_dir" ] && (( 10#$last_dir > n )) && n=$((10#$last_dir))
+    n=$((10#$n))
 
-    echo "Writing to $outdir ..."
-    local i=0 page id sd fronts=0 backs=0 blanks=0
-    for page in "${pages[@]}"; do
-        if [ "$P_SOURCE" = "ADF Duplex" ] && (( i % 2 == 1 )); then
-            # back of the sheet just written
-            sd=$(magick "$page" -shave 5%x5% -colorspace Gray -format '%[fx:standard_deviation]' info:)
-            write_photo_file "$page" "$outdir/backs/$id-back.jpg" jpeg
-            backs=$((backs + 1))
-            if [ -n "$PHOTO_BACK_BLANK_STDDEV" ] && (( $(echo "$sd < $PHOTO_BACK_BLANK_STDDEV" | bc -l) )); then
-                mkdir -p "$outdir/backs/blank"
-                mv "$outdir/backs/$id-back.jpg" "$outdir/backs/blank/"
-                blanks=$((blanks + 1))
-                echo "  $id back: stddev=$sd (< $PHOTO_BACK_BLANK_STDDEV, moved to backs/blank/)"
+    local step=1
+    [ "$P_SOURCE" = "ADF Duplex" ] && step=2
+    local i front back name job sd rep_out rep_cols total_cols=0 prints=0 parked=0 primary backfile
+    for (( i = 0; i < ${#pages[@]}; i += step )); do
+        front="${pages[$i]}"
+        back=""
+        [ "$step" = 2 ] && [ -n "${pages[$((i + 1))]:-}" ] && back="${pages[$((i + 1))]}"
+        n=$((n + 1))
+        name="${P_BATCH}_$(printf '%04d' "$n")"
+        job="$WORKDIR/$name"
+        mkdir -p "$job"
+
+        # Primary: the sensor-line repair (see repair-lines) on the raw front.
+        # A failed repair never costs the scan — fall back to the raw front.
+        rep_cols=0
+        if [ "$P_REPAIR" = true ]; then
+            if rep_out=$(python3 "$SCRIPT_DIR/repair-lines" --threshold "$P_REPAIR_THRESHOLD" \
+                             "$front" "$job/.repaired.tif" 2>&1); then
+                rep_cols=$(echo "$rep_out" | sed -n 's/^Repaired \([0-9]*\) column.*/\1/p')
+                echo "$rep_out" | grep -v '^Repaired ' | sed "s/^ */  $name repair: /"
             else
-                echo "  $id back: stddev=$sd"
+                echo "WARNING: $name line repair failed, primary is unrepaired: $(echo "$rep_out" | tail -1)"
+                cp "$front" "$job/.repaired.tif"
             fi
         else
-            n=$((n + 1))
-            id=$(printf '%04d' "$n")
-            write_photo_file "$page" "$outdir/$id.tif" tiff
-            fronts=$((fronts + 1))
-            echo "  $id front: $(magick identify -ping -format '%wx%h' "$outdir/$id.tif"), $(wc -c < "$outdir/$id.tif" | awk '{printf "%.1fMB", $1/1048576}')"
+            cp "$front" "$job/.repaired.tif"
         fi
-        i=$((i + 1))
+        total_cols=$((total_cols + ${rep_cols:-0}))
+        if [ "$P_PRIMARY_FORMAT" = tiff ]; then
+            primary="$name.tif"; render_photo "$job/.repaired.tif" "$job/$primary" tiff
+        else
+            primary="$name.jpg"; render_photo "$job/.repaired.tif" "$job/$primary" jpeg95
+        fi
+        rm -f "$job/.repaired.tif"
+        render_photo "$front" "$job/${name}_original.tif" tiff
+
+        backfile=""
+        if [ -n "$back" ]; then
+            sd=$(magick "$back" -shave 5%x5% -colorspace Gray -format '%[fx:standard_deviation]' info:)
+            if [ -n "$PHOTO_BACK_BLANK_STDDEV" ] && (( $(echo "$sd < $PHOTO_BACK_BLANK_STDDEV" | bc -l) )); then
+                mkdir -p "$batchdir/blank-backs"
+                render_photo "$back" "$job/${name}_back.jpg" jpeg90
+                mv "$job/${name}_back.jpg" "$batchdir/blank-backs/"
+                parked=$((parked + 1))
+                echo "  $name back: stddev=$sd (< $PHOTO_BACK_BLANK_STDDEV — parked in blank-backs/, not uploaded)"
+            else
+                backfile="${name}_back.jpg"
+                render_photo "$back" "$job/$backfile" jpeg90
+                echo "  $name back: stddev=$sd"
+            fi
+        fi
+
+        python3 - "$job/job.json" "$name" "$P_ALBUM" "$P_BATCH" "$n" "$P_EXIF_DATE" \
+                  "$primary" "${name}_original.tif" "$backfile" "${rep_cols:-0}" <<'PY'
+import json, sys, datetime
+f, name, album, batch, num, exif_date, primary, original, back, cols = sys.argv[1:]
+json.dump({
+    "name": name, "album": album, "batch": batch, "number": int(num),
+    "scanned_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "photo_date": exif_date or None,
+    "files": {"primary": primary, "original": original, "back": back or None},
+    "repaired_columns": int(cols),
+}, open(f, "w"), indent=2)
+PY
+        # Into the spool atomically: copy to a dotted dir, then rename.
+        rm -rf "$batchdir/.$name.partial"
+        cp -r "$job" "$batchdir/.$name.partial"
+        mv "$batchdir/.$name.partial" "$batchdir/$name"
+        printf '%s\n' "$n" > "$batchdir/.counter.tmp" && mv "$batchdir/.counter.tmp" "$batchdir/.counter"
+        rm -rf "$job"
+        prints=$((prints + 1))
+        echo "  $name: $(magick identify -ping -format '%wx%h' "$batchdir/$name/$primary"), repaired ${rep_cols:-0} col(s), primary $(mb "$batchdir/$name/$primary"), original $(mb "$batchdir/$name/${name}_original.tif")"
     done
 
-    local summary="$fronts photo(s)"
-    [ "$P_SOURCE" = "ADF Duplex" ] && summary="$summary + $backs back(s), $blanks moved to backs/blank"
-    echo "Done: [photo] $summary → $outdir"
+    # Kick the uploader now rather than waiting for its timer (best effort —
+    # the timer picks the job up anyway).
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl start --no-block ix500-immich-upload.service 2>/dev/null || true
+    fi
+
+    local summary="$prints print(s) queued for Immich album '$P_ALBUM', repaired $total_cols line column(s)"
+    [ "$parked" -gt 0 ] && summary="$summary, $parked blank back(s) parked"
+    echo "Done: [photo] $summary"
 }
 
 if [ "$PROFILE" = photo ]; then
