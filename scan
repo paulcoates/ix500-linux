@@ -217,9 +217,10 @@ run_photo_scan() {
     P_REPAIR="${PHOTO_REPAIR_LINES:-true}"
     P_REPAIR_THRESHOLD="${PHOTO_REPAIR_THRESHOLD:-3}"
     P_PRIMARY_FORMAT="${PHOTO_PRIMARY_FORMAT:-jpeg}"
-    # Scanner-side auto-crop. Off = keep the scanner background around the
-    # print (needed to measure skew/edges for deskew + trim).
-    P_SWCROP="${PHOTO_SWCROP:-true}"
+    # Scanner-side auto-crop. Off (default) = keep the scanner background
+    # around the print so deskew-trim can straighten + trim it precisely;
+    # on = the scanner's own axis-aligned crop, no deskew (older behaviour).
+    P_SWCROP="${PHOTO_SWCROP:-false}"
     P_EXIF_DATE=""
     local spool="${PHOTO_SPOOL_DIR}"
 
@@ -337,45 +338,82 @@ run_photo_scan() {
         job="$WORKDIR/$name"
         mkdir -p "$job"
 
-        # Primary: the sensor-line repair (see repair-lines) on the raw front.
-        # A failed repair never costs the scan — fall back to the raw front.
+        # Geometry. With the scanner's auto-crop off (PHOTO_SWCROP=false, the
+        # default) the print sits on the scanner background and deskew-trim
+        # measures it: the original is the print + 6mm margin, cropped with
+        # no resampling; line repair runs only inside the print (its own
+        # edges would otherwise look like sensor lines); the primary is then
+        # straightened and trimmed 0.5mm inside the print's real edge. Any
+        # failure falls back to the plain capture — it never costs the scan.
+        local orig_src="$front" primary_src back_src="$back" geo bbox size="" rep_out
+        local -a roi_args=()
+        if [ "$P_SWCROP" = no ]; then
+            if geo=$(python3 "$SCRIPT_DIR/deskew-trim" --crop-only --margin-mm 6 "$front" "$job/.orig.tif" 2>&1); then
+                orig_src="$job/.orig.tif"
+                bbox=$(echo "$geo" | sed -n 's/.*bbox=//p')
+                [ -n "$bbox" ] && roi_args=(--roi "$(echo "$bbox" | awk -F, -v m=$((3 * P_RES * 10 / 254)) \
+                    '{printf "%d,%d,%d,%d", $1+m, $2+m, $3-m, $4-m}')")
+            else
+                echo "WARNING: $name crop failed, original is the uncropped capture: $(echo "$geo" | tail -1)"
+            fi
+        fi
+
+        # Sensor-line repair (see repair-lines).
         rep_cols=0
+        primary_src="$front"
         if [ "$P_REPAIR" = true ]; then
-            if rep_out=$(python3 "$SCRIPT_DIR/repair-lines" --threshold "$P_REPAIR_THRESHOLD" \
+            if rep_out=$(python3 "$SCRIPT_DIR/repair-lines" --threshold "$P_REPAIR_THRESHOLD" "${roi_args[@]}" \
                              "$front" "$job/.repaired.tif" 2>&1); then
                 rep_cols=$(echo "$rep_out" | sed -n 's/^Repaired \([0-9]*\) column.*/\1/p')
                 echo "$rep_out" | grep -v '^Repaired ' | sed "s/^ */  $name repair: /"
+                primary_src="$job/.repaired.tif"
             else
                 echo "WARNING: $name line repair failed, primary is unrepaired: $(echo "$rep_out" | tail -1)"
-                cp "$front" "$job/.repaired.tif"
             fi
-        else
-            cp "$front" "$job/.repaired.tif"
         fi
         total_cols=$((total_cols + ${rep_cols:-0}))
-        if [ "$P_PRIMARY_FORMAT" = tiff ]; then
-            primary="$name.tif"; render_photo "$job/.repaired.tif" "$job/$primary" tiff
-        else
-            primary="$name.jpg"; render_photo "$job/.repaired.tif" "$job/$primary" jpeg95
+
+        if [ "$P_SWCROP" = no ]; then
+            if geo=$(python3 "$SCRIPT_DIR/deskew-trim" "$primary_src" "$job/.primary.tif" 2>&1); then
+                primary_src="$job/.primary.tif"
+                size=$(echo "$geo" | sed -n 's/.*print=\([0-9.]*x[0-9.]*\)mm.*/\1/p')
+                echo "$geo" | sed -e "s/^WARNING: /WARNING: $name /" -e "/^WARNING/!s/^/  $name front: /"
+            else
+                echo "WARNING: $name deskew failed, primary is not straightened/trimmed: $(echo "$geo" | tail -1)"
+            fi
+            if [ -n "$back" ]; then
+                if geo=$(python3 "$SCRIPT_DIR/deskew-trim" ${size:+--size "$size"} "$back" "$job/.back.tif" 2>&1); then
+                    back_src="$job/.back.tif"
+                    echo "$geo" | grep -v '^note:' | sed -e "s/^WARNING: /WARNING: $name back /" -e "/^WARNING/!s/^/  $name back: /"
+                else
+                    echo "WARNING: $name back deskew failed, back is uncropped: $(echo "$geo" | tail -1)"
+                fi
+            fi
         fi
-        rm -f "$job/.repaired.tif"
-        render_photo "$front" "$job/${name}_original.tif" tiff
+
+        if [ "$P_PRIMARY_FORMAT" = tiff ]; then
+            primary="$name.tif"; render_photo "$primary_src" "$job/$primary" tiff
+        else
+            primary="$name.jpg"; render_photo "$primary_src" "$job/$primary" jpeg95
+        fi
+        render_photo "$orig_src" "$job/${name}_original.tif" tiff
 
         backfile=""
         if [ -n "$back" ]; then
-            sd=$(magick "$back" -shave 5%x5% -colorspace Gray -format '%[fx:standard_deviation]' info:)
+            sd=$(magick "$back_src" -shave 5%x5% -colorspace Gray -format '%[fx:standard_deviation]' info:)
             if [ -n "$PHOTO_BACK_BLANK_STDDEV" ] && (( $(echo "$sd < $PHOTO_BACK_BLANK_STDDEV" | bc -l) )); then
                 mkdir -p "$batchdir/blank-backs"
-                render_photo "$back" "$job/${name}_back.jpg" jpeg90
+                render_photo "$back_src" "$job/${name}_back.jpg" jpeg90
                 mv "$job/${name}_back.jpg" "$batchdir/blank-backs/"
                 parked=$((parked + 1))
                 echo "  $name back: stddev=$sd (< $PHOTO_BACK_BLANK_STDDEV — parked in blank-backs/, not uploaded)"
             else
                 backfile="${name}_back.jpg"
-                render_photo "$back" "$job/$backfile" jpeg90
+                render_photo "$back_src" "$job/$backfile" jpeg90
                 echo "  $name back: stddev=$sd"
             fi
         fi
+        rm -f "$job"/.orig.tif "$job"/.repaired.tif "$job"/.primary.tif "$job"/.back.tif
 
         python3 - "$job/job.json" "$name" "$P_ALBUM" "$P_BATCH" "$n" "$P_EXIF_DATE" \
                   "$primary" "${name}_original.tif" "$backfile" "${rep_cols:-0}" <<'PY'

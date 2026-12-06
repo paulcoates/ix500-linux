@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""deskew-trim - straighten and trim a photo print scanned with background around it.
+
+usage: deskew-trim SRC OUT [--crop-only] [--size WxH] [--inset-mm N] [--margin-mm N]
+
+SRC is a scan made with the scanner's own auto-crop *off* (PHOTO_SWCROP=false),
+so the print sits on the scanner's plain background. The print's outline is
+found by comparing every pixel to the background colour (sampled from the
+left, right and bottom margins, which a print fed top-edge-first never
+reaches), then fitted with a minimum-area rectangle:
+
+  OUT      SRC rotated by the rectangle's angle (sub-degree, cubic
+           interpolation) and cropped to the print, --inset-mm inside its
+           edge so no background sliver or ragged print edge survives.
+With --crop-only, OUT is instead SRC cropped to the print's axis-aligned
+bounds plus --margin-mm, *without* resampling — the untouched archival
+original, keeping the print's real edges and a strip of background. (The
+photo pipeline then line-repairs that crop and runs the full deskew-trim on
+it; the margin must stay wider than the print's shadow so the background
+colour can still be sampled.)
+
+--size WxH (mm, e.g. the front's measured size when trimming the back of the
+same print): a side with no clear edge — typical for a white print back on
+the light background — is placed from the opposite side instead.
+
+If the outline doesn't look like a print (not rectangular enough, angle
+larger than --max-angle, implausible size) OUT is still written, cropped
+to the detected bounds without rotation, and a WARNING line is printed so
+the caller can surface it. Prints one summary line, e.g.
+`deskew: angle=-0.62deg print=181.2x130.9mm inset=0.5mm`.
+"""
+import argparse
+import sys
+
+import cv2
+import numpy as np
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = None
+SCALE = 8                # analyse at 1/8 resolution (75dpi from 600dpi)
+
+
+def load(path):
+    im = Image.open(path)
+    dpi = float((im.info.get("dpi") or (600, 600))[0] or 600)
+    return np.asarray(im.convert("RGB")), dpi
+
+
+def save(path, arr, dpi):
+    Image.fromarray(arr).save(path, format="TIFF", compression="tiff_deflate", dpi=(dpi, dpi))
+
+
+def find_print(img):
+    """Return (minAreaRect in full-res coords, contour fill ratio, bbox) or None."""
+    h, w = img.shape[:2]
+    small = cv2.resize(img, (w // SCALE, h // SCALE), interpolation=cv2.INTER_AREA).astype(np.float32)
+    sh, sw = small.shape[:2]
+    m = max(2, sw // 50)
+    # Background = left/right/bottom margins (the print enters top-first and
+    # is narrower than the feeder), robust to the odd speck.
+    frame = np.concatenate([small[:, :m].reshape(-1, 3), small[:, -m:].reshape(-1, 3),
+                            small[-m:, :].reshape(-1, 3)])
+    bg = np.median(frame, axis=0)
+    dist = np.linalg.norm(small - bg, axis=2)
+    noise = np.median(np.abs(np.linalg.norm(frame - bg, axis=1)))
+    thr = max(12.0, 6 * noise)
+    mask = (dist > thr).astype(np.uint8)
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k, iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    c = max(contours, key=cv2.contourArea)
+    # Fill holes (e.g. a white sky region matching the background) so the
+    # outline, not the content, decides the rectangle.
+    hull = cv2.convexHull(c)
+    rect = cv2.minAreaRect(hull)
+    (cx, cy), (rw, rh), ang = rect
+    fill = cv2.contourArea(hull) / max(rw * rh, 1)
+    x, y, bw, bh = cv2.boundingRect(hull)
+    full = ((cx * SCALE + SCALE / 2, cy * SCALE + SCALE / 2), (rw * SCALE, rh * SCALE), ang)
+    return full, fill, (x * SCALE, y * SCALE, bw * SCALE, bh * SCALE), bg, thr
+
+
+def side_profile(gray, name, box, lo, hi, b):
+    """Median brightness perpendicular to one side over [lo, hi) along it.
+    Returns (profile ordered outside → inside, absolute coord of index 0, step)."""
+    h, w = gray.shape
+    x0, y0, x1, y1 = box
+    if name == "top":
+        o = max(0, y0 - b); return np.median(gray[o:y0 + b, lo:hi], axis=1), o, 1
+    if name == "left":
+        o = max(0, x0 - b); return np.median(gray[lo:hi, o:x0 + b], axis=0), o, 1
+    if name == "bottom":
+        e = min(h, y1 + b); return np.median(gray[y1 - b:e, lo:hi], axis=1)[::-1], e - 1, -1
+    e = min(w, x1 + b); return np.median(gray[lo:hi, x1 - b:e], axis=0)[::-1], e - 1, -1
+
+
+def measure_edges(gray, box, px, band_mm=4.0, segments=12):
+    """Find the print's real edge on each side of `box` (axis-aligned, after
+    rotation) and fit a line to it.
+
+    The coarse colour-difference outline also swallows the soft shadow a
+    print casts on the scanner background (and, on the leading edge, a bright
+    glint off the paper's cut edge), ending up 1.5-2.5mm outside the print.
+    Perpendicular to a side, the median brightness runs background →
+    shadow/glint ramp → a *sharp* step into the print; the steepest point
+    within ±band_mm of the coarse edge is the edge. Measured in `segments`
+    slices along the middle 80% of each side and line-fitted, so a print
+    trimmed slightly out of square (common: a few tenths of a degree) is
+    handled too. Returns {side: (intercept, slope, n_points) or None}.
+    """
+    x0, y0, x1, y1 = box
+    b = int(band_mm * px)
+    lines = {}
+    for name in ("top", "bottom", "left", "right"):
+        lo, hi = (x0, x1) if name in ("top", "bottom") else (y0, y1)
+        lo, hi = int(lo + 0.1 * (hi - lo)), int(hi - 0.1 * (hi - lo))
+        pts = []
+        for k in range(segments):
+            a, c = lo + (hi - lo) * k // segments, lo + (hi - lo) * (k + 1) // segments
+            prof, base, step = side_profile(gray, name, box, a, c, b)
+            prof = np.convolve(prof, np.ones(5) / 5, mode="same")
+            grad = np.abs(prof[3:] - prof[:-3])
+            grad[:2] = grad[-2:] = 0                              # convolution edge effects
+            if grad.max() >= 20:
+                pts.append(((a + c) / 2, base + step * (int(np.argmax(grad)) + 1.5)))
+        if len(pts) >= segments // 2:
+            t, v = np.array(pts, dtype=float).T
+            slope, icpt = np.polyfit(t, v, 1)
+            lines[name] = (icpt, slope, len(pts))
+        else:
+            lines[name] = None
+    return lines
+
+
+def tilt_deg(lines):
+    """Median residual tilt over the measured sides (OpenCV angle sense)."""
+    est = [np.degrees(np.arctan(ln[1] if n in ("top", "bottom") else -ln[1]))
+           for n, ln in lines.items() if ln]
+    return float(np.median(est)) if est else 0.0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("src")
+    ap.add_argument("out")
+    ap.add_argument("--crop-only", action="store_true")
+    ap.add_argument("--size", help="print size hint WxH in mm for sides without a clear edge")
+    ap.add_argument("--inset-mm", type=float, default=0.5)
+    ap.add_argument("--margin-mm", type=float, default=2.0)
+    ap.add_argument("--max-angle", type=float, default=5.0)
+    args = ap.parse_args()
+
+    img, dpi = load(args.src)
+    h, w = img.shape[:2]
+    px = dpi / 25.4
+    found = find_print(img)
+    if found is None:
+        print("WARNING: deskew: no print found against the background — left uncropped")
+        save(args.out, img, dpi)
+        return 0
+    (center, (rw, rh), ang), fill, (bx, by, bw, bh), bg, thr = found
+
+    # Normalise minAreaRect's angle to the smallest correction (-45..45].
+    # (OpenCV versions differ: [-90,0) vs (0,90].)
+    while ang > 45:
+        ang -= 90
+        rw, rh = rh, rw
+    while ang <= -45:
+        ang += 90
+        rw, rh = rh, rw
+    ok = (fill > 0.97 and abs(ang) <= args.max_angle
+          and 40 * px < min(rw, rh) and max(rw, rh) < max(w, h))
+
+    m = int(args.margin_mm * px)
+    x0, y0 = max(0, bx - m), max(0, by - m)
+    x1, y1 = min(w, bx + bw + m), min(h, by + bh + m)
+    if args.crop_only:
+        save(args.out, np.ascontiguousarray(img[y0:y1, x0:x1]), dpi)
+        print(f"crop: print bounds + {args.margin_mm}mm margin = {(x1 - x0) / px:.1f}x{(y1 - y0) / px:.1f}mm "
+              f"bbox={bx},{by},{bx + bw},{by + bh}")
+        return 0
+
+    if not ok:
+        print(f"WARNING: deskew: outline doesn't look like a print (fill={fill:.3f} angle={ang:.2f}deg "
+              f"size={rw / px:.0f}x{rh / px:.0f}mm) — cropped to bounds without rotation")
+        save(args.out, np.ascontiguousarray(img[y0:y1, x0:x1]), dpi)
+        return 0
+
+    cx, cy = center
+    coarse = (int(round(cx - rw / 2)), int(round(cy - rh / 2)), int(round(cx + rw / 2)), int(round(cy + rh / 2)))
+    # The outline's angle comes from a 1/8-scale, shadow-biased mask; refine
+    # it from the print's own edges (up to 2 corrections).
+    first = ang
+    for i in range(3):
+        M = cv2.getRotationMatrix2D(center, ang, 1.0)
+        rotated = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        gray = cv2.cvtColor(rotated, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        lines = measure_edges(gray, coarse, px)
+        resid = tilt_deg(lines)
+        if abs(resid) < 0.03 or i == 2:
+            break
+        ang += resid
+
+    # Crop to the innermost point of each fitted edge line over the side's
+    # full extent, then inset — no background survives even on a print
+    # that isn't perfectly square. Sides without a clear edge keep the
+    # coarse outline (and the warning says so).
+    x0, y0, x1, y1 = coarse
+    def at_ends(ln, lo, hi):
+        return (ln[0] + ln[1] * lo, ln[0] + ln[1] * hi)
+    ex0 = max(at_ends(lines["left"], y0, y1)) if lines["left"] else x0
+    ex1 = min(at_ends(lines["right"], y0, y1)) if lines["right"] else x1
+    ey0 = max(at_ends(lines["top"], x0, x1)) if lines["top"] else y0
+    ey1 = min(at_ends(lines["bottom"], x0, x1)) if lines["bottom"] else y1
+    if args.size:
+        sw_mm, sh_mm = (float(v) for v in args.size.lower().split("x"))
+        if not lines["top"] and lines["bottom"]:
+            ey0 = ey1 - sh_mm * px
+        if not lines["bottom"] and lines["top"]:
+            ey1 = ey0 + sh_mm * px
+        if not lines["left"] and lines["right"]:
+            ex0 = ex1 - sw_mm * px
+        if not lines["right"] and lines["left"]:
+            ex1 = ex0 + sw_mm * px
+    inset = args.inset_mm * px
+    cx0, cy0 = int(round(ex0 + inset)), int(round(ey0 + inset))
+    cx1, cy1 = int(round(ex1 - inset)), int(round(ey1 - inset))
+    missing = [n for n, ln in lines.items() if not ln]
+    if missing:
+        how = "placed from the opposite side + --size" if args.size else "kept the coarse outline"
+        print(f"{'note' if args.size else 'WARNING'}: deskew: no clear print edge on {', '.join(missing)} — {how}")
+    save(args.out, np.ascontiguousarray(rotated[max(0, cy0):min(h, cy1), max(0, cx0):min(w, cx1)]), dpi)
+    shape = " ".join(f"{n}{np.degrees(np.arctan(ln[1])):+.2f}" for n, ln in lines.items() if ln)
+    print(f"deskew: angle={ang:+.2f}deg (outline {first:+.2f}) print={(ex1 - ex0) / px:.1f}x{(ey1 - ey0) / px:.1f}mm "
+          f"edge-slopes-deg({shape}) inset={args.inset_mm}mm fill={fill:.3f}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

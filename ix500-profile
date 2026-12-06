@@ -23,7 +23,7 @@
 #   PHOTO_REPAIR_LINES       true | false — repair fixed sensor lines (default: true)
 #   PHOTO_REPAIR_THRESHOLD   line detection threshold, 0-255 levels (default: 3)
 #   PHOTO_PRIMARY_FORMAT     jpeg | tiff — the repaired, on-top version (default: jpeg)
-#   PHOTO_SWCROP             true | false — scanner auto-crop (default: true)
+#   PHOTO_SWCROP             true | false — scanner auto-crop instead of deskew-trim (default: false)
 #   KEEP_RAW                 true | false — keep raw scanner TIFFs in /var/tmp
 #   KEEP_RAW_COUNT           how many raw scans to keep      (default: 3)
 
@@ -108,7 +108,7 @@ show() {
         echo "  PHOTO_BACK_BLANK_STDDEV = ${PHOTO_BACK_BLANK_STDDEV:-<off>}"
         echo "  PHOTO_REPAIR_LINES      = ${PHOTO_REPAIR_LINES:-true} (threshold ${PHOTO_REPAIR_THRESHOLD:-3})"
         echo "  PHOTO_PRIMARY_FORMAT    = ${PHOTO_PRIMARY_FORMAT:-jpeg}"
-        echo "  PHOTO_SWCROP            = ${PHOTO_SWCROP:-true}"
+        echo "  PHOTO_SWCROP            = ${PHOTO_SWCROP:-false} (false = deskew + trim)"
         echo "  KEEP_RAW                = ${KEEP_RAW:-false} (count ${KEEP_RAW_COUNT:-3})"
     fi
 }

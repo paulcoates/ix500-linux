@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """repair-lines - remove fixed vertical sensor lines from an ADF scan.
 
-usage: repair-lines IN.tiff OUT.tiff [--threshold N] [--max-width N]
+usage: repair-lines IN.tiff OUT.tiff [--threshold N] [--max-width N] [--roi x0,y0,x1,y1]
 
 A sheet-fed scanner reads every page through the same fixed line of sensor
 pixels, so a scratch, film or speck on the glass marks the *same columns*
@@ -81,13 +81,20 @@ def main():
     ap.add_argument("--max-width", type=int, default=4,
                     help="widest group of columns treated as a sensor line")
     ap.add_argument("--passes", type=int, default=3, help="max detect+repair passes")
+    ap.add_argument("--roi", help="x0,y0,x1,y1: detect + repair only inside this region (the print's "
+                                  "interior on an uncropped scan, so the print's own edges and the "
+                                  "background around it never look like sensor lines)")
     ap.add_argument("--dry-run", action="store_true", help="report only, don't write")
     args = ap.parse_args()
 
     im = Image.open(args.src)
     info = {k: v for k, v in im.info.items() if k in ("dpi",)}
     dpi = (info.get("dpi") or (600, 600))[0] or 600
-    img = np.asarray(im.convert("RGB")).copy()
+    full = np.asarray(im.convert("RGB")).copy()
+    img = full                                  # a view: repairs land in `full`
+    if args.roi:
+        x0, y0, x1, y1 = (int(v) for v in args.roi.split(","))
+        img = full[max(0, y0):y1, max(0, x0):x1]
 
     # Several passes: closely spaced lines (this scanner has a cluster of
     # them ~20mm left of centre) mask each other's reference columns, so the
@@ -101,7 +108,7 @@ def main():
     print(f"Repaired {len(total)} column(s)")
 
     if not args.dry_run:
-        Image.fromarray(img).save(args.dst, format="TIFF", compression="tiff_deflate", **info)
+        Image.fromarray(full).save(args.dst, format="TIFF", compression="tiff_deflate", **info)
     return 0
 
 
