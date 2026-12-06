@@ -8,11 +8,12 @@ Press the scanner button → get a PDF. That's it.
 
 - **One-button scanning** - press the hardware button, get a PDF
 - **Duplex A4 color** - scans both sides automatically
-- **Smart blank detection** - skips empty back pages (20% threshold)
+- **Optional blank-page skip** - off by default, see [Blank-page skip false positives](#blank-page-skip-false-positives)
 - **Auto color/grayscale** - converts B&W pages to grayscale for smaller files
 - **Three output modes** - upload to [Paperless-ngx](https://docs.paperless-ngx.com/) via API, write to a Paperless consume folder, or save locally with OCR
 - **Clickable notifications** - open the result directly from the notification
 - **Robust disconnect handling** - no crashes when scanner is unplugged
+- **Photo profile** - switch to 600dpi lossless TIFF capture of photo prints for a photo library (e.g. Immich), see [Profiles](#profiles)
 
 ### Paperless-ngx API mode (recommended)
 When `PAPERLESS_URL` and `PAPERLESS_TOKEN` are set, scans are uploaded directly to Paperless-ngx via its API. Paperless handles OCR, archiving, compression, and search.
@@ -30,6 +31,7 @@ Without Paperless configured, scans are processed locally with ocrmypdf (Dutch +
 - **ImageMagick** (`magick`) - per-page image processing and PDF creation
 - **Ghostscript** (`gs`) - concatenates the per-page PDFs into one document
 - **bc** - floating point math for color detection
+- **exiftool** - photo profile only: writes make/model/date EXIF tags
 - **libnotify** (`notify-send`), **xdg-utils** (`xdg-open`), **xdg-terminal-exec** - desktop notifications
 
 Local mode only:
@@ -63,6 +65,70 @@ scan                  # Auto-named: scan-YYYY-MM-DD-HHMMSS.pdf
 scan my-document      # Custom name: my-document.pdf
 ```
 
+### Profiles
+
+The iX500 has one button, so what the button does is set by a profile,
+switched with `ix500-profile`. It writes a small state file
+(`/var/lib/ix500-linux/profile.env`, override with `PROFILE_FILE`) that
+`scan` sources on every press, so a switch applies to the next scan without
+restarting the service.
+
+```bash
+ix500-profile                                   # show the active profile
+ix500-profile document                          # PDFs (Paperless / local OCR) — the default
+ix500-profile photo PHOTO_BATCH=xmas-1995 PHOTO_DATE=1995-12
+ix500-profile set PHOTO_ROTATE=90               # change a setting, keep the profile
+ix500-profile unset PHOTO_DATE
+```
+
+#### Photo profile
+
+For archival scans of photo prints. None of the document clean-up runs,
+because each of those steps damages a photo: the `-level 0%,90%` white-point
+clip blows out highlights, `--swdespeck` removes grain and fine detail,
+colour detection turns sepia prints grey, and the JPEG q75 PDF loses detail
+for good. Instead:
+
+- 600dpi colour (the iX500's optical maximum, 8 bits per channel), with no
+  despeckle and no blank skip. `--swcrop` still trims the background.
+- The front of each print is saved as `PHOTO_OUTPUT_DIR/<batch>/NNNN.tif`,
+  a deflate-compressed lossless TIFF with 600dpi and EXIF Make/Model/
+  ImageDescription set, plus DateTimeOriginal if `PHOTO_DATE` is set
+  (otherwise a photo library files everything under the day you scanned it).
+- Backs (duplex) go to `<batch>/backs/NNNN-back.jpg` (JPEG q90, 4:4:4),
+  paired with the front by number. Backs often carry a handwritten date or
+  names. Exclude `**/backs/**` in your photo library to keep them out of
+  the timeline.
+- Nothing is discarded. Each back's measured grey standard deviation is
+  logged. Once you've looked at real values, setting `PHOTO_BACK_BLANK_STDDEV`
+  *moves* backs below it to `backs/blank/` for bulk deletion later.
+- Numbering continues across button presses within a batch, and files are
+  copied in under a dotted temporary name then renamed, so a library scan
+  never sees a partial file.
+
+| Setting | Default | |
+|---|---|---|
+| `PHOTO_OUTPUT_DIR` | — (required) | Where batch folders are created. Set in the service env, not the profile |
+| `PHOTO_OUTPUT_REQUIRE_MOUNT` | `false` | `true` refuses to scan unless `PHOTO_OUTPUT_DIR` is a mountpoint. Set it when that dir is a bind/NFS mount, so a missing mount can't put photos on local disk |
+| `PHOTO_BATCH` | today's date | Batch folder name (sanitised to `A-Za-z0-9._-`) |
+| `PHOTO_DATE` | — | `YYYY`, `YYYY-MM` or `YYYY-MM-DD` → EXIF DateTimeOriginal (missing parts = 01) |
+| `PHOTO_ROTATE` | `0` | `90`/`180`/`270` — lossless rotation of fronts and backs; feed a batch in one orientation |
+| `PHOTO_RESOLUTION` | `600` | 50–600 |
+| `PHOTO_SOURCE` | `ADF Duplex` | or `ADF Front` to skip backs |
+| `PHOTO_BGCOLOR` | `Default` | `White`/`Black` — scanner background colour option; may help cropping of direct-fed prints |
+| `PHOTO_OVERSCAN` | `On` | `Default`/`Off` — the backend notes overscan may conflict with bgcolor |
+| `PHOTO_BACK_BLANK_STDDEV` | off | e.g. `0.02` — see above; measure first |
+| `KEEP_RAW` | `false` | `true` keeps the untouched scanimage TIFFs in `$TMPDIR/ix500-raw-<ts>/` for comparing settings (newest `KEEP_RAW_COUNT`, default 3; skipped if it would leave <1GB free) |
+
+Tips: feed one print at a time to start with. Use a carrier sleeve for
+fragile or valuable prints. Note that `--swcrop` then crops to the sleeve,
+not the print, and the sleeve adds haze. Clean both glass strips before a
+photo session: dust shows up as thin vertical lines that text documents hide.
+
+Memory: at 600dpi an uncropped full page is ~113MB raw. Converting one
+measured ~440MB peak RSS in ImageMagick, and a cropped print is a fraction
+of that. Pages are processed one at a time.
+
 ### Service management
 ```bash
 just status    # Show service status
@@ -84,6 +150,8 @@ Settings are stored in `~/.config/environment.d/scanner.conf` (managed by `just 
 | `PAPERLESS_TOKEN` | Paperless-ngx API token (API mode) |
 | `PAPERLESS_CONSUME_DIR` | Path to Paperless consume folder (folder mode) |
 | `TMPDIR` | Scratch dir for page TIFFs (default `/var/tmp`) — see [Scratch space](#scratch-space) |
+| `PROFILE` | `document` (default) or `photo`. Normally set via `ix500-profile`, see [Profiles](#profiles) |
+| `PHOTO_*`, `KEEP_RAW` | Photo profile settings, see [Photo profile](#photo-profile) |
 
 ### Scratch space
 
@@ -138,7 +206,7 @@ is visible immediately instead of silent. Raise `SWSKIP` only after
 measuring real ink coverage across your own documents' blank backsides —
 don't guess a number.
 
-### Scanner options (in `scan`)
+### Scanner options (in `scan`, document profile)
 
 | Option | Value | Purpose |
 |--------|-------|---------|

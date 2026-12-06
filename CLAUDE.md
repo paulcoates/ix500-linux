@@ -11,7 +11,8 @@ One-button scanning workflow for the Fujitsu ScanSnap iX500 on Linux. Press the 
 Two core scripts:
 
 - **`scan-button-poll`** — Polls the scanner button every 0.1s via `scanimage -A`; triggers `scan` on press with 3s debounce; sends push notifications via Apprise on success/failure
-- **`scan`** — Drives the actual scanning: duplex TIFF capture at 300 DPI with bleed margin → optional per-page color/grayscale detection (10% saturation threshold) → per-page ImageMagick TIFF→PDF conversion concatenated with Ghostscript (`assemble_pdf`) → delivery via API upload, consume folder, or local OCR. `assemble_pdf` works one page at a time on purpose: a single `magick page-*.tiff out.pdf` over all pages loads every raw raster into RAM at once and OOM-killed on a large (29-page) scan.
+- **`ix500-profile`** — Writes `/var/lib/ix500-linux/profile.env` (`PROFILE=document|photo` + `PHOTO_*` settings, values `printf %q`-quoted). `scan` sources it on every run, so profile changes need no service restart and override the service env.
+- **`scan`** — Photo profile (`PROFILE=photo`) is `run_photo_scan`, which exits before the document path runs: 600dpi, no despeckle/level/colour-detect/skip, front → `PHOTO_OUTPUT_DIR/<batch>/NNNN.tif` (deflate TIFF + exiftool tags), duplex back → `backs/NNNN-back.jpg`. All settings are validated before scanimage runs, so a bad value never wastes a feed. Document profile, the default: duplex TIFF capture at 300 DPI with bleed margin → optional per-page color/grayscale detection (10% saturation threshold) → per-page ImageMagick TIFF→PDF conversion concatenated with Ghostscript (`assemble_pdf`) → delivery via API upload, consume folder, or local OCR. `assemble_pdf` works one page at a time on purpose: a single `magick page-*.tiff out.pdf` over all pages loads every raw raster into RAM at once and OOM-killed on a large (29-page) scan.
 
 ### Docker deployment (recommended)
 
@@ -103,7 +104,7 @@ The interactive installer detects the scanner, asks for mode and preferences, co
 |---|---|---|
 | Scan resolution | 300 DPI | `scan` |
 | Bleed margin | 10 mm | `scan` |
-| Blank page skip threshold | 20% | `scan` (`--swskip`) |
+| Blank page skip threshold | `SWSKIP`, default 0 (off) | `scan` (`--swskip`) |
 | Background white-point clip | `-level 0%,90%` | `scan` — fixes gray background/bleed-through/crease visibility that raw scanimage output has vs. OEM ScanSnap Manager |
 | PDF JPEG compression | `-compress JPEG -quality 75` | `scan` `assemble_pdf` — `-quality` alone is a no-op for ImageMagick PDF output; without `-compress JPEG` a 300dpi color page is ~32MB per page instead of <1MB |
 | PDF assembly | per-page `magick` TIFF→PDF, then `gs` concat | `scan` `assemble_pdf` — one page in RAM at a time; the old all-pages-at-once `magick` call OOM-killed on a 29-page scan |
@@ -114,12 +115,15 @@ The interactive installer detects the scanner, asks for mode and preferences, co
 | USB command timeout | 30s | `scan-button-poll` (`SCAN_CMD_TIMEOUT`, wraps `scanimage` in `detect_device`/`get_button_state`) |
 | OCR languages | `nld+eng` | `scan` (local mode only) |
 | JPEG quality | 60 | `scan` (local mode only) |
+| Photo profile | 600dpi, deflate TIFF fronts, JPEG q90 4:4:4 backs | `scan` `run_photo_scan`, settings via `ix500-profile` — see README "Photo profile" |
 | Scratch dir | `/var/tmp` (override `TMPDIR`) | `scan` `SCRATCH_BASE` — deliberately not `/tmp`, which is often tmpfs; a big batch of ~32MB TIFFs there OOM-kills on a small host |
 
 ## Conventions
 
 - The `scan` script keeps its resolved temp dir in `WORKDIR` (not `TMPDIR`) to avoid shadowing the standard env var. The *base* it's created under is `SCRATCH_BASE` = `${TMPDIR:-/var/tmp}` — `/var/tmp`, not `/tmp`, because `/tmp` is tmpfs on many distros and a large scan's TIFF working set there is unreclaimable RAM (this is what OOM-killed a 29-page scan on a 1GB LXC).
 - `cleanup` (EXIT trap) only deletes `WORKDIR` on success or a pre-scan failure. If pages were captured and a later step failed, it renames the dir to `$SCRATCH_BASE/ix500-failed-<timestamp>/` for manual recovery (README "Recovering a failed scan"), pruning all but the newest such dir. `scan-button-poll` forwards the kept path into the failure notification by grepping `scan`'s stdout for `^Kept the scanned pages at:`.
+- Photo output is written via `write_photo_file`: convert + exiftool in `WORKDIR` (real extension, so exiftool recognises the format), copy to `.<name>.partial` in the destination, then rename. Never write straight into a library folder.
+- `show_scan_log` filters the fujitsu backend's level-5 debug chatter (`read_from_buffer: nothing to do`, `buffer_isblank:`). Use it instead of a raw `cat` of the scanimage log.
 - Color/grayscale detection runs in both Paperless and local modes when enabled — it reduces upload/file size.
 - When `COLOR_DETECT=false`, all pages are converted to grayscale (no ImageMagick analysis).
 - All dependencies are in `/usr/bin`; no Homebrew paths needed in the service file.
