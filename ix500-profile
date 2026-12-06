@@ -1,0 +1,118 @@
+#!/bin/bash
+# ix500-profile - switch the scanner between document and photo scanning
+#
+# The iX500 has one button and no function selector, so the profile lives in
+# a small state file that `scan` sources on every button press — changes
+# take effect on the next scan, no service restart needed.
+#
+#   ix500-profile                          show the active profile + settings
+#   ix500-profile document                 PDFs to Paperless (the default)
+#   ix500-profile photo [KEY=VALUE ...]    photo prints to PHOTO_OUTPUT_DIR
+#   ix500-profile set KEY=VALUE ...        change settings, keep the profile
+#   ix500-profile unset KEY ...            back to the default for KEY
+#
+# Settings (photo profile; see "Photo profile" in the README):
+#   PHOTO_BATCH              folder name for this batch      (default: today's date)
+#   PHOTO_DATE               YYYY | YYYY-MM | YYYY-MM-DD → EXIF DateTimeOriginal
+#   PHOTO_ROTATE             0 | 90 | 180 | 270              (default: 0)
+#   PHOTO_RESOLUTION         50-600                          (default: 600)
+#   PHOTO_SOURCE             "ADF Duplex" | "ADF Front"      (default: ADF Duplex)
+#   PHOTO_BGCOLOR            Default | White | Black         (default: Default)
+#   PHOTO_OVERSCAN           Default | On | Off              (default: On)
+#   PHOTO_BACK_BLANK_STDDEV  e.g. 0.02 — move backs below this to backs/blank/
+#   KEEP_RAW                 true | false — keep raw scanner TIFFs in /var/tmp
+#   KEEP_RAW_COUNT           how many raw scans to keep      (default: 3)
+
+set -e
+
+PROFILE_FILE="${PROFILE_FILE:-/var/lib/ix500-linux/profile.env}"
+KEYS=(PROFILE PHOTO_BATCH PHOTO_DATE PHOTO_ROTATE PHOTO_RESOLUTION PHOTO_SOURCE
+      PHOTO_BGCOLOR PHOTO_OVERSCAN PHOTO_BACK_BLANK_STDDEV KEEP_RAW KEEP_RAW_COUNT)
+
+usage() {
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+valid_key() {
+    local k
+    for k in "${KEYS[@]}"; do [ "$k" = "$1" ] && return 0; done
+    return 1
+}
+
+# Cheap sanity checks so a typo fails here, not after paper has been fed.
+# `scan` re-validates everything authoritatively before it scans.
+check_value() {
+    local k="$1" v="$2"
+    case "$k" in
+        PROFILE)          [[ "$v" =~ ^(document|photo)$ ]] ;;
+        PHOTO_ROTATE)     [[ "$v" =~ ^(0|90|180|270)$ ]] ;;
+        PHOTO_RESOLUTION) [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 600 )) ;;
+        PHOTO_SOURCE)     [[ "$v" =~ ^(ADF\ Duplex|ADF\ Front)$ ]] ;;
+        PHOTO_BGCOLOR)    [[ "$v" =~ ^(Default|White|Black)$ ]] ;;
+        PHOTO_OVERSCAN)   [[ "$v" =~ ^(Default|On|Off)$ ]] ;;
+        PHOTO_DATE)       [[ "$v" =~ ^[0-9]{4}([-:][0-9]{2}([-:][0-9]{2})?)?$ ]] ;;
+        PHOTO_BACK_BLANK_STDDEV) [[ "$v" =~ ^0?\.[0-9]+$ ]] ;;
+        KEEP_RAW)         [[ "$v" =~ ^(true|false)$ ]] ;;
+        KEEP_RAW_COUNT)   [[ "$v" =~ ^[1-9][0-9]*$ ]] ;;
+        PHOTO_BATCH)      [ -n "$v" ] ;;
+    esac || { echo "Invalid value for $k: '$v'" >&2; exit 1; }
+}
+
+# Rewrite the state file with KEY replaced (empty value = remove the key).
+# Values are written with printf %q so `scan` can source the file safely.
+write_key() {
+    local k="$1" v="$2" tmp
+    mkdir -p "$(dirname "$PROFILE_FILE")"
+    tmp=$(mktemp "$PROFILE_FILE.XXXXXX")
+    { [ -f "$PROFILE_FILE" ] && grep -v "^$k=" "$PROFILE_FILE" || true; } > "$tmp"
+    [ -n "$v" ] && printf '%s=%q\n' "$k" "$v" >> "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$PROFILE_FILE"
+}
+
+apply_assignments() {
+    local a k v
+    for a in "$@"; do
+        [[ "$a" == *=* ]] || { echo "Expected KEY=VALUE, got '$a'" >&2; exit 1; }
+        k="${a%%=*}"; v="${a#*=}"
+        valid_key "$k" || { echo "Unknown setting '$k' (one of: ${KEYS[*]})" >&2; exit 1; }
+        [ -n "$v" ] && check_value "$k" "$v"
+        write_key "$k" "$v"
+    done
+}
+
+show() {
+    local PROFILE="" PHOTO_BATCH="" PHOTO_DATE="" PHOTO_ROTATE="" PHOTO_RESOLUTION="" \
+          PHOTO_SOURCE="" PHOTO_BGCOLOR="" PHOTO_OVERSCAN="" PHOTO_BACK_BLANK_STDDEV="" \
+          KEEP_RAW="" KEEP_RAW_COUNT=""
+    # shellcheck source=/dev/null
+    [ -r "$PROFILE_FILE" ] && . "$PROFILE_FILE"
+    echo "Profile: ${PROFILE:-document}    ($PROFILE_FILE)"
+    if [ "${PROFILE:-document}" = photo ]; then
+        echo "  PHOTO_BATCH             = ${PHOTO_BATCH:-<today: $(date '+%Y-%m-%d')>}"
+        echo "  PHOTO_DATE              = ${PHOTO_DATE:-<none — library uses file date>}"
+        echo "  PHOTO_ROTATE            = ${PHOTO_ROTATE:-0}"
+        echo "  PHOTO_RESOLUTION        = ${PHOTO_RESOLUTION:-600}"
+        echo "  PHOTO_SOURCE            = ${PHOTO_SOURCE:-ADF Duplex}"
+        echo "  PHOTO_BGCOLOR           = ${PHOTO_BGCOLOR:-Default}"
+        echo "  PHOTO_OVERSCAN          = ${PHOTO_OVERSCAN:-On}"
+        echo "  PHOTO_BACK_BLANK_STDDEV = ${PHOTO_BACK_BLANK_STDDEV:-<off>}"
+        echo "  KEEP_RAW                = ${KEEP_RAW:-false} (count ${KEEP_RAW_COUNT:-3})"
+    fi
+}
+
+case "${1:-}" in
+    "")        show ;;
+    -h|--help|help) usage ;;
+    document)  shift; apply_assignments "$@"; write_key PROFILE document; show ;;
+    photo)     shift; apply_assignments "$@"; write_key PROFILE photo; show ;;
+    set)       shift; [ $# -gt 0 ] || usage 1; apply_assignments "$@"; show ;;
+    unset)     shift; [ $# -gt 0 ] || usage 1
+               for k in "$@"; do
+                   valid_key "$k" || { echo "Unknown setting '$k'" >&2; exit 1; }
+                   write_key "$k" ""
+               done
+               show ;;
+    *)         usage 1 ;;
+esac

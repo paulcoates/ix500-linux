@@ -15,8 +15,28 @@
 # - Color scan with optional auto-grayscale conversion (COLOR_DETECT)
 # - Optional skip of blank pages (back sides) — off by default, see SWSKIP
 # - Multi-page batch to single PDF
+#
+# Two profiles, chosen per scan by PROFILE (see "Profiles" in the README):
+#   document (default): everything above — PDF tuned for text documents
+#   photo:              600dpi lossless TIFF per print, no clean-up, written
+#                       to PHOTO_OUTPUT_DIR/<batch>/ (e.g. an Immich external
+#                       library) — see run_photo_scan below
 
 set -e
+
+# Profile state file, written by `ix500-profile`. Sourced on *every* run
+# rather than read once from the service environment, so switching between
+# document and photo scanning (or changing the photo batch name/date/
+# rotation) takes effect on the next button press without restarting
+# scan-button. Values in it override the service environment.
+PROFILE_FILE="${PROFILE_FILE:-/var/lib/ix500-linux/profile.env}"
+# shellcheck source=/dev/null
+[ -r "$PROFILE_FILE" ] && . "$PROFILE_FILE"
+PROFILE="${PROFILE:-document}"
+case "$PROFILE" in
+    document|photo) ;;
+    *) echo "Error: unknown PROFILE '$PROFILE' (expected document or photo)"; exit 1 ;;
+esac
 
 # Blank-page skip threshold, in percent of dark pixels (SANE fujitsu
 # backend's own --swskip option). A page-side whose ink coverage is below
@@ -112,6 +132,219 @@ assemble_pdf() {
     mv "$tmp" "$out"
 }
 
+# Echo scanimage's captured output, minus the fujitsu backend's debug
+# chatter at SANE_DEBUG_FUJITSU=5: the swskip decision lines (summarised as
+# a WARNING below instead) and `read_from_buffer: nothing to do`, which the
+# backend logs every ~5ms while it waits on the scanner — hundreds of lines
+# per page at 300dpi, several times that at 600dpi.
+show_scan_log() {
+    grep -v -e "buffer_isblank:" -e "read_from_buffer: nothing to do" -e '^$' "$SCAN_LOG" || true
+}
+
+# ---------------------------------------------------------------------------
+# Photo profile
+# ---------------------------------------------------------------------------
+# Archival capture of photo prints, for a photo library (Immich etc.) rather
+# than Paperless. Deliberately does *none* of the document clean-up below,
+# because each of those steps destroys something a photo needs:
+#   -level 0%,90%     clips highlights (white fur, skies, faces) to pure white
+#   --swdespeck 2     removes fine detail/film grain as "dust"
+#   COLOR_DETECT      turns sepia/toned black-and-white prints into flat gray
+#   JPEG q75 PDF      lossy, 4:2:0 chroma, nothing to restore from later
+# Instead: 600dpi (the iX500's optical maximum), the raw capture untouched
+# apart from an optional lossless rotation, saved as a deflate-compressed
+# TIFF master. Colour restoration etc. belongs in a photo editor, working
+# from that master.
+#
+# Duplex by default: the back of a print often carries a handwritten date or
+# names. Backs go to <batch>/backs/NNNN-back.jpg (paired by number with the
+# front's <batch>/NNNN.tif) so a photo library can exclude them with a
+# `**/backs/**` pattern. Nothing is ever discarded: --swskip is forced off,
+# and the optional PHOTO_BACK_BLANK_STDDEV only *moves* near-blank backs to
+# backs/blank/. Every back's measured stddev is logged so that threshold can
+# be set from real data instead of guessed.
+
+# "1995" / "1995-12" / "1995:12:01" -> "1995:12:01 00:00:00" (EXIF format).
+# Missing month/day default to 01, so a year-only date still sorts into the
+# right year in a photo library's timeline.
+normalise_photo_date() {
+    local d="${1//-/:}" y m dd
+    [[ "$d" =~ ^([0-9]{4})(:([0-9]{2}))?(:([0-9]{2}))?$ ]] || return 1
+    y=${BASH_REMATCH[1]}
+    m=${BASH_REMATCH[3]:-01}
+    dd=${BASH_REMATCH[5]:-01}
+    (( 10#$m >= 1 && 10#$m <= 12 && 10#$dd >= 1 && 10#$dd <= 31 )) || return 1
+    echo "$y:$m:$dd 00:00:00"
+}
+
+# Convert one raw scanimage page into its delivered form and move it into
+# place. All conversion + exiftool work happens in WORKDIR (local disk, real
+# file extension so exiftool knows the format); the result is copied to the
+# destination under a dotted name with no image extension, then renamed —
+# a photo library scanning the folder never sees a partial file.
+write_photo_file() {
+    local src="$1" dst="$2" kind="$3" out
+    local -a rot=() exif=()
+    [ "$P_ROTATE" != 0 ] && rot=(-rotate "$P_ROTATE")
+    if [ "$kind" = tiff ]; then
+        out="$src.out.tif"
+        magick "$src" "${rot[@]}" -depth 8 -units PixelsPerInch -density "$P_RES" \
+            -compress Zip -define tiff:predictor=2 "$out"
+    else
+        out="$src.out.jpg"
+        magick "$src" "${rot[@]}" -units PixelsPerInch -density "$P_RES" \
+            -sampling-factor 4:4:4 -quality 90 "$out"
+    fi
+    exif=(-Make=Fujitsu "-Model=ScanSnap iX500" "-Software=ix500-linux scan (photo profile)"
+          "-ImageDescription=Scanned print, batch $P_BATCH")
+    [ -n "$P_EXIF_DATE" ] && exif+=("-DateTimeOriginal=$P_EXIF_DATE" "-CreateDate=$P_EXIF_DATE")
+    exiftool -q -q -overwrite_original "${exif[@]}" "$out"
+    local partial
+    partial="$(dirname "$dst")/.$(basename "$dst").partial"
+    cp "$out" "$partial"
+    chmod 644 "$partial"
+    mv "$partial" "$dst"
+    rm -f "$out"
+}
+
+run_photo_scan() {
+    P_RES="${PHOTO_RESOLUTION:-600}"
+    P_SOURCE="${PHOTO_SOURCE:-ADF Duplex}"
+    P_BGCOLOR="${PHOTO_BGCOLOR:-Default}"
+    P_OVERSCAN="${PHOTO_OVERSCAN:-On}"
+    P_ROTATE="${PHOTO_ROTATE:-0}"
+    P_BATCH="${PHOTO_BATCH:-$(date '+%Y-%m-%d')}"
+    P_EXIF_DATE=""
+
+    # Validate everything *before* the paper goes through the feeder.
+    if [ -z "$PHOTO_OUTPUT_DIR" ] || [ ! -d "$PHOTO_OUTPUT_DIR" ] || [ ! -w "$PHOTO_OUTPUT_DIR" ]; then
+        echo "Error: PHOTO_OUTPUT_DIR '${PHOTO_OUTPUT_DIR}' is not set or not a writable directory"
+        exit 1
+    fi
+    # On a container, the output dir is a bind mount; if the mount is ever
+    # missing, the mountpoint is just an empty dir on the (small) rootfs and
+    # photos would silently land there instead of in the library.
+    if [ "${PHOTO_OUTPUT_REQUIRE_MOUNT:-false}" = true ] && ! mountpoint -q "$PHOTO_OUTPUT_DIR"; then
+        echo "Error: PHOTO_OUTPUT_DIR '$PHOTO_OUTPUT_DIR' is not a mountpoint (PHOTO_OUTPUT_REQUIRE_MOUNT=true)"
+        exit 1
+    fi
+    [[ "$P_RES" =~ ^[0-9]+$ ]] && (( P_RES >= 50 && P_RES <= 600 )) \
+        || { echo "Error: PHOTO_RESOLUTION '$P_RES' must be 50-600"; exit 1; }
+    case "$P_SOURCE" in "ADF Front"|"ADF Duplex") ;;
+        *) echo "Error: PHOTO_SOURCE '$P_SOURCE' must be 'ADF Front' or 'ADF Duplex'"; exit 1 ;; esac
+    case "$P_BGCOLOR" in Default|White|Black) ;;
+        *) echo "Error: PHOTO_BGCOLOR '$P_BGCOLOR' must be Default, White or Black"; exit 1 ;; esac
+    case "$P_OVERSCAN" in Default|On|Off) ;;
+        *) echo "Error: PHOTO_OVERSCAN '$P_OVERSCAN' must be Default, On or Off"; exit 1 ;; esac
+    case "$P_ROTATE" in 0|90|180|270) ;;
+        *) echo "Error: PHOTO_ROTATE '$P_ROTATE' must be 0, 90, 180 or 270"; exit 1 ;; esac
+    if [ -n "$PHOTO_DATE" ]; then
+        P_EXIF_DATE=$(normalise_photo_date "$PHOTO_DATE") \
+            || { echo "Error: PHOTO_DATE '$PHOTO_DATE' must be YYYY, YYYY-MM or YYYY-MM-DD"; exit 1; }
+    fi
+    if [ -n "$PHOTO_BACK_BLANK_STDDEV" ] && ! [[ "$PHOTO_BACK_BLANK_STDDEV" =~ ^0?\.[0-9]+$ ]]; then
+        echo "Error: PHOTO_BACK_BLANK_STDDEV '$PHOTO_BACK_BLANK_STDDEV' must be a decimal like 0.02"
+        exit 1
+    fi
+    # Batch name becomes a directory: keep it to a safe charset, no leading dot.
+    P_BATCH=$(printf '%s' "$P_BATCH" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^\.*//')
+    [ -n "$P_BATCH" ] || { echo "Error: PHOTO_BATCH is empty after sanitising"; exit 1; }
+
+    local outdir="$PHOTO_OUTPUT_DIR/$P_BATCH"
+    mkdir -p "$outdir/backs"
+
+    echo "Profile: photo"
+    echo "Scanning photos ($P_SOURCE, ${P_RES}dpi, rotate $P_ROTATE, batch '$P_BATCH')..."
+    SCAN_LOG="$WORKDIR/.scanimage.log"
+    SANE_DEBUG_FUJITSU=5 scanimage --device "$DEVICE" \
+        --format=tiff \
+        --resolution "$P_RES" \
+        --mode Color \
+        --source "$P_SOURCE" \
+        --page-width "$PAGE_WIDTH_MM" \
+        --page-height "$PAGE_HEIGHT_MM" \
+        --swskip 0 \
+        --swdespeck 0 \
+        --swcrop=yes \
+        --overscan "$P_OVERSCAN" \
+        --bgcolor "$P_BGCOLOR" \
+        --prepick On \
+        --buffermode On \
+        --batch="$WORKDIR/page-%04d.tiff" \
+        --batch-count=-1 \
+        > "$SCAN_LOG" 2>&1 || true
+    show_scan_log
+
+    local -a pages=()
+    compgen -G "$WORKDIR/page-*.tiff" >/dev/null && pages=("$WORKDIR"/page-*.tiff)
+    if [ "${#pages[@]}" -eq 0 ]; then
+        echo "No pages scanned (feeder empty?)"
+        exit 1
+    fi
+    echo "Scanned ${#pages[@]} page-side(s)"
+
+    # Optional: keep the untouched scanimage TIFFs for comparing settings
+    # (cleaning, carrier sleeve vs direct feed, bgcolor...). Local disk, newest
+    # KEEP_RAW_COUNT kept; skipped if it would leave under 1GB free.
+    if [ "${KEEP_RAW:-false}" = true ]; then
+        local raw="$SCRATCH_BASE/ix500-raw-$TIMESTAMP" need_kb avail_kb
+        need_kb=$(du -sk "$WORKDIR" | awk '{print $1}')
+        avail_kb=$(df -Pk "$SCRATCH_BASE" | awk 'NR==2 {print $4}')
+        if (( avail_kb > need_kb + 1048576 )); then
+            mkdir -p "$raw"
+            cp -p "${pages[@]}" "$raw/"
+            ls -dt "$SCRATCH_BASE"/ix500-raw-* 2>/dev/null | tail -n +$(( ${KEEP_RAW_COUNT:-3} + 1 )) | xargs -r rm -rf
+            echo "Raw scanner TIFFs kept at: $raw"
+        else
+            echo "WARNING: not keeping raw TIFFs — only $((avail_kb / 1024))MB free on $SCRATCH_BASE"
+        fi
+    fi
+
+    # Continue numbering from whatever this batch already holds, so several
+    # button presses (or a re-run after a failure) never overwrite a photo.
+    local last n
+    last=$(find "$outdir" -maxdepth 3 -type f \( -name '[0-9][0-9][0-9][0-9].tif' \
+             -o -name '[0-9][0-9][0-9][0-9]-back.jpg' \) 2>/dev/null \
+           | sed 's|.*/||' | cut -c1-4 | sort -n | tail -1)
+    n=$((10#${last:-0}))
+
+    echo "Writing to $outdir ..."
+    local i=0 page id sd fronts=0 backs=0 blanks=0
+    for page in "${pages[@]}"; do
+        if [ "$P_SOURCE" = "ADF Duplex" ] && (( i % 2 == 1 )); then
+            # back of the sheet just written
+            sd=$(magick "$page" -shave 5%x5% -colorspace Gray -format '%[fx:standard_deviation]' info:)
+            write_photo_file "$page" "$outdir/backs/$id-back.jpg" jpeg
+            backs=$((backs + 1))
+            if [ -n "$PHOTO_BACK_BLANK_STDDEV" ] && (( $(echo "$sd < $PHOTO_BACK_BLANK_STDDEV" | bc -l) )); then
+                mkdir -p "$outdir/backs/blank"
+                mv "$outdir/backs/$id-back.jpg" "$outdir/backs/blank/"
+                blanks=$((blanks + 1))
+                echo "  $id back: stddev=$sd (< $PHOTO_BACK_BLANK_STDDEV, moved to backs/blank/)"
+            else
+                echo "  $id back: stddev=$sd"
+            fi
+        else
+            n=$((n + 1))
+            id=$(printf '%04d' "$n")
+            write_photo_file "$page" "$outdir/$id.tif" tiff
+            fronts=$((fronts + 1))
+            echo "  $id front: $(magick identify -ping -format '%wx%h' "$outdir/$id.tif"), $(du -h "$outdir/$id.tif" | cut -f1)"
+        fi
+        i=$((i + 1))
+    done
+
+    local summary="$fronts photo(s)"
+    [ "$P_SOURCE" = "ADF Duplex" ] && summary="$summary + $backs back(s), $blanks moved to backs/blank"
+    echo "Done: [photo] $summary → $outdir"
+}
+
+if [ "$PROFILE" = photo ]; then
+    run_photo_scan
+    exit 0
+fi
+
+echo "Profile: document"
 echo "Scanning (duplex, color, A4)..."
 # SANE_DEBUG_FUJITSU=5 is the fujitsu backend's own log level for its
 # swskip decision ("buffer_isblank: blank!") — everything else at that
@@ -138,7 +371,7 @@ SANE_DEBUG_FUJITSU=5 scanimage --device "$DEVICE" \
     --batch="$WORKDIR/page-%04d.tiff" \
     --batch-count=-1 \
     > "$SCAN_LOG" 2>&1 || true
-grep -v "buffer_isblank:\|^$" "$SCAN_LOG"
+show_scan_log
 
 # Count scanned pages
 PAGECOUNT=$(ls -1 "$WORKDIR"/page-*.tiff 2>/dev/null | wc -l)

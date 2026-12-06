@@ -112,13 +112,20 @@ while true; do
             else
                 BODY="${DONE_MSG:-Scan saved successfully}"
                 [ -n "$WARN_MSG" ] && BODY="$BODY"$'\n'"$WARN_MSG"
+                # Photo profile with KEEP_RAW=true: say where the raw TIFFs are
+                RAW_MSG=$(echo "$SCAN_OUTPUT" | grep "^Raw scanner TIFFs kept at:" | tail -1)
+                [ -n "$RAW_MSG" ] && BODY="$BODY"$'\n'"$RAW_MSG"
                 notify "Scan Complete" "$BODY"
             fi
         else
             log "Scan failed"
             # If scan kept the captured pages for recovery, surface where.
             KEPT_MSG=$(echo "$SCAN_OUTPUT" | grep "^Kept the scanned pages at:" | tail -1)
-            notify "Scan Failed" "${KEPT_MSG:-Something went wrong.} Check logs: journalctl -u scan-button.service"
+            # Otherwise surface scan's own error (e.g. a bad photo-profile
+            # setting or a missing PHOTO_OUTPUT_DIR mount) rather than a
+            # generic message.
+            ERR_MSG=$(echo "$SCAN_OUTPUT" | grep -E "^(Error:|No pages scanned)" | tail -1)
+            notify "Scan Failed" "${KEPT_MSG:-${ERR_MSG:-Something went wrong.}} Check logs: journalctl -u scan-button.service"
         fi
 
         # Debounce - wait before polling again to let button release
