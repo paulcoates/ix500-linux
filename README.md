@@ -13,7 +13,7 @@ Press the scanner button → get a PDF. That's it.
 - **Three output modes** - upload to [Paperless-ngx](https://docs.paperless-ngx.com/) via API, write to a Paperless consume folder, or save locally with OCR
 - **Clickable notifications** - open the result directly from the notification
 - **Robust disconnect handling** - no crashes when scanner is unplugged
-- **Photo profile** - switch to 600dpi lossless TIFF capture of photo prints for a photo library (e.g. Immich), see [Profiles](#profiles)
+- **Photo profile** - 600dpi capture of photo prints with sensor-line repair, uploaded to Immich as a stack (repaired / lossless original / back), see [Profiles](#profiles)
 
 ### Paperless-ngx API mode (recommended)
 When `PAPERLESS_URL` and `PAPERLESS_TOKEN` are set, scans are uploaded directly to Paperless-ngx via its API. Paperless handles OCR, archiving, compression, and search.
@@ -32,6 +32,7 @@ Without Paperless configured, scans are processed locally with ocrmypdf (Dutch +
 - **Ghostscript** (`gs`) - concatenates the per-page PDFs into one document
 - **bc** - floating point math for color detection
 - **exiftool** - photo profile only: writes make/model/date EXIF tags
+- **python3** with **numpy** + **Pillow** - photo profile only: `repair-lines`, `ix500-immich-upload`
 - **libnotify** (`notify-send`), **xdg-utils** (`xdg-open`), **xdg-terminal-exec** - desktop notifications
 
 Local mode only:
@@ -83,51 +84,85 @@ ix500-profile unset PHOTO_DATE
 
 #### Photo profile
 
-For archival scans of photo prints. None of the document clean-up runs,
-because each of those steps damages a photo: the `-level 0%,90%` white-point
-clip blows out highlights, `--swdespeck` removes grain and fine detail,
-colour detection turns sepia prints grey, and the JPEG q75 PDF loses detail
-for good. Instead:
+For archival scans of photo prints into [Immich](https://immich.app/). None
+of the document clean-up runs, because each of those steps damages a photo:
+the `-level 0%,90%` white-point clip blows out highlights, `--swdespeck`
+removes grain and fine detail, colour detection turns sepia prints grey, and
+the JPEG q75 PDF loses detail for good.
 
-- 600dpi colour (the iX500's optical maximum, 8 bits per channel), with no
-  despeckle and no blank skip. `--swcrop` still trims the background.
-- The front of each print is saved as `PHOTO_OUTPUT_DIR/<batch>/NNNN.tif`,
-  a deflate-compressed lossless TIFF with 600dpi and EXIF Make/Model/
-  ImageDescription set, plus DateTimeOriginal if `PHOTO_DATE` is set
-  (otherwise a photo library files everything under the day you scanned it).
-- Backs (duplex) go to `<batch>/backs/NNNN-back.jpg` (JPEG q90, 4:4:4),
-  paired with the front by number. Backs often carry a handwritten date or
-  names. Exclude `**/backs/**` in your photo library to keep them out of
-  the timeline.
-- Nothing is discarded. Each back's measured grey standard deviation is
-  logged. Once you've looked at real values, setting `PHOTO_BACK_BLANK_STDDEV`
-  *moves* backs below it to `backs/blank/` for bulk deletion later.
-- Numbering continues across button presses within a batch, and files are
-  copied in under a dotted temporary name then renamed, so a library scan
-  never sees a partial file.
+Per print (one sheet through the ADF), `scan` writes a *job* to
+`PHOTO_SPOOL_DIR/<batch>/<batch>_NNNN/`:
+
+| File | What |
+|---|---|
+| `<batch>_NNNN.jpg` | **Primary**: sensor lines repaired (see below), JPEG q95 4:4:4 (or TIFF with `PHOTO_PRIMARY_FORMAT=tiff`) |
+| `<batch>_NNNN_original.tif` | The untouched 600dpi capture, lossless deflate TIFF |
+| `<batch>_NNNN_back.jpg` | The back of the print (duplex), JPEG q90. Often carries a handwritten date or names |
+| `job.json` | Album, date, file roles, repaired column count |
+
+All three get EXIF Make/Model, plus DateTimeOriginal from `PHOTO_DATE`.
+Without a date, Immich files the photos under the day they were scanned.
+Only lossless rotation is ever applied to the original. Jobs land in the
+spool via a dotted temporary dir and a rename, and numbering continues
+across button presses (`<batch>/.counter`). The button press finishes once
+the job is spooled and never waits on Immich.
+
+**`ix500-immich-upload`** (systemd timer every minute, also started by
+`scan` after each photo scan) then, per job:
+
+1. uploads each file via `POST /api/assets`
+2. verifies the checksum Immich stored equals the local SHA-1, so a spool
+   copy is only deleted once Immich has proven it holds the exact bytes
+3. stacks them in this order: primary on top, then original, then back
+4. adds them to the album named after the batch, creating it on first use
+5. deletes the job from the spool
+
+Progress is saved to the job's `state.json` after every step, so a crash or
+Immich outage resumes where it left off. Failures send an Apprise alert
+(at most one per `IMMICH_ALERT_INTERVAL` minutes) and a "recovered" message
+afterwards. Requires `IMMICH_URL` and `IMMICH_API_KEY`. The key needs asset
+upload/read, stack create and album create/read/add.
+
+**Sensor-line repair (`repair-lines`).** A sheet-fed scanner reads every page
+through the same fixed sensor pixels, so a scratch or film on the glass marks
+the same columns of every scan. On the iX500 this was developed for, those
+columns lose contrast: lighter than their neighbours on dark photos,
+darker on white paper. `repair-lines` finds narrow (≤4px) columns whose
+deviation from their neighbours is systematic and brightness-correlated
+along the full height. It checks the top and bottom halves independently,
+keeps only local maxima (so a line's echo in neighbouring columns doesn't
+also get "repaired"), and ignores a 2% edge margin. Each bad column is then
+fitted as `observed = a·true + b` against its neighbours and the fit is
+inverted, keeping the real detail rather than blurring it. It runs up to 3
+passes for clustered lines and logs every repaired column. No calibration is
+needed, so it doesn't matter where the auto-crop puts the print. The
+untouched capture is always kept as the original.
+
+Feed prints **top edge first**, picture facing the same way as a document.
+They then come out upright with no rotation, portrait or landscape. Only
+prints wider than the feeder (~21cm) need to go in sideways with
+`PHOTO_ROTATE`. Use a carrier sleeve only for fragile prints. `--swcrop` then
+crops to the sleeve, and the sleeve adds haze and its own scratches.
 
 | Setting | Default | |
 |---|---|---|
-| `PHOTO_OUTPUT_DIR` | — (required) | Where batch folders are created. Set in the service env, not the profile |
-| `PHOTO_OUTPUT_REQUIRE_MOUNT` | `false` | `true` refuses to scan unless `PHOTO_OUTPUT_DIR` is a mountpoint. Set it when that dir is a bind/NFS mount, so a missing mount can't put photos on local disk |
-| `PHOTO_BATCH` | today's date | Batch folder name (sanitised to `A-Za-z0-9._-`) |
-| `PHOTO_DATE` | — | `YYYY`, `YYYY-MM` or `YYYY-MM-DD` → EXIF DateTimeOriginal (missing parts = 01) |
-| `PHOTO_ROTATE` | `0` | `90`/`180`/`270` — lossless rotation of fronts and backs; feed a batch in one orientation |
+| `PHOTO_SPOOL_DIR` | (required) | Spool for jobs. Set in the service env, not the profile |
+| `PHOTO_SPOOL_REQUIRE_MOUNT` | `false` | `true` refuses to scan unless the spool is a mountpoint, so a missing bind/NFS mount can't fill local disk |
+| `PHOTO_BATCH` | today's date | Immich album name (the spool dir/file names use a sanitised copy) |
+| `PHOTO_DATE` | (none) | `YYYY`, `YYYY-MM` or `YYYY-MM-DD` → EXIF DateTimeOriginal (missing parts = 01) |
+| `PHOTO_ROTATE` | `0` | `90`/`180`/`270`, lossless, applied to all files |
 | `PHOTO_RESOLUTION` | `600` | 50–600 |
 | `PHOTO_SOURCE` | `ADF Duplex` | or `ADF Front` to skip backs |
-| `PHOTO_BGCOLOR` | `Default` | `White`/`Black` — scanner background colour option; may help cropping of direct-fed prints |
-| `PHOTO_OVERSCAN` | `On` | `Default`/`Off` — the backend notes overscan may conflict with bgcolor |
-| `PHOTO_BACK_BLANK_STDDEV` | off | e.g. `0.02` — see above; measure first |
-| `KEEP_RAW` | `false` | `true` keeps the untouched scanimage TIFFs in `$TMPDIR/ix500-raw-<ts>/` for comparing settings (newest `KEEP_RAW_COUNT`, default 3; skipped if it would leave <1GB free) |
+| `PHOTO_REPAIR_LINES` | `true` | sensor-line repair on the primary |
+| `PHOTO_REPAIR_THRESHOLD` | `3` | detection threshold in 0–255 levels. Real lines measured 4–19 |
+| `PHOTO_PRIMARY_FORMAT` | `jpeg` | `tiff` for a lossless primary too |
+| `PHOTO_BGCOLOR` / `PHOTO_OVERSCAN` | `Default` / `On` | scanner background/overscan options |
+| `PHOTO_BACK_BLANK_STDDEV` | off | e.g. `0.02`: backs below this are parked in `<batch>/blank-backs/` and not uploaded. Every back's stddev is logged; measure first (blank backs measured ~0.015 fed directly, ~0.16 through a carrier) |
+| `KEEP_RAW` | `false` | `true` keeps the raw scanimage TIFFs in `$TMPDIR/ix500-raw-<ts>/` (newest `KEEP_RAW_COUNT`, default 3; skipped below 1GB free) |
 
-Tips: feed one print at a time to start with. Use a carrier sleeve for
-fragile or valuable prints. Note that `--swcrop` then crops to the sleeve,
-not the print, and the sleeve adds haze. Clean both glass strips before a
-photo session: dust shows up as thin vertical lines that text documents hide.
-
-Memory: at 600dpi an uncropped full page is ~113MB raw. Converting one
-measured ~440MB peak RSS in ImageMagick, and a cropped print is a fraction
-of that. Pages are processed one at a time.
+Memory: measured peaks of ~440MB (ImageMagick on an uncropped 600dpi full
+page) and ~370MB (`repair-lines` on a 13MP print). They're never concurrent,
+so budget about 1GB plus headroom.
 
 ### Service management
 ```bash

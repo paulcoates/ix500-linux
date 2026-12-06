@@ -12,7 +12,10 @@ Two core scripts:
 
 - **`scan-button-poll`** — Polls the scanner button every 0.1s via `scanimage -A`; triggers `scan` on press with 3s debounce; sends push notifications via Apprise on success/failure
 - **`ix500-profile`** — Writes `/var/lib/ix500-linux/profile.env` (`PROFILE=document|photo` + `PHOTO_*` settings, values `printf %q`-quoted). `scan` sources it on every run, so profile changes need no service restart and override the service env.
-- **`scan`** — Photo profile (`PROFILE=photo`) is `run_photo_scan`, which exits before the document path runs: 600dpi, no despeckle/level/colour-detect/skip, front → `PHOTO_OUTPUT_DIR/<batch>/NNNN.tif` (deflate TIFF + exiftool tags), duplex back → `backs/NNNN-back.jpg`. All settings are validated before scanimage runs, so a bad value never wastes a feed. Document profile, the default: duplex TIFF capture at 300 DPI with bleed margin → optional per-page color/grayscale detection (10% saturation threshold) → per-page ImageMagick TIFF→PDF conversion concatenated with Ghostscript (`assemble_pdf`) → delivery via API upload, consume folder, or local OCR. `assemble_pdf` works one page at a time on purpose: a single `magick page-*.tiff out.pdf` over all pages loads every raw raster into RAM at once and OOM-killed on a large (29-page) scan.
+- **`scan`** — Photo profile (`PROFILE=photo`) is `run_photo_scan`, which exits before the document path runs: 600dpi, no despeckle/level/colour-detect/skip. Per print it writes a job to `PHOTO_SPOOL_DIR/<batch>/<batch>_NNNN/`: primary (`repair-lines` output, JPEG q95 4:4:4), `_original.tif` (untouched, deflate), `_back.jpg`, `job.json`. All settings are validated before scanimage runs, so a bad value never wastes a feed.
+- **`repair-lines`** (python3/numpy/Pillow) — detects and inverts fixed vertical sensor lines (contrast-loss columns) via a per-column linear fit against neighbours; see README "Sensor-line repair". Tuned against real raws: earlier naive versions flagged print edges (now a 2% margin), echoes at ±REF px (now local-max only) and picture features (now top/bottom halves must both agree).
+- **`ix500-immich-upload`** (python3 stdlib + curl) — systemd timer; uploads spooled jobs, verifies Immich's checksum before deleting, stacks primary→original→back, adds to the batch album; resumable via per-job `state.json`.
+- **`scan`** — Document profile, the default: duplex TIFF capture at 300 DPI with bleed margin → optional per-page color/grayscale detection (10% saturation threshold) → per-page ImageMagick TIFF→PDF conversion concatenated with Ghostscript (`assemble_pdf`) → delivery via API upload, consume folder, or local OCR. `assemble_pdf` works one page at a time on purpose: a single `magick page-*.tiff out.pdf` over all pages loads every raw raster into RAM at once and OOM-killed on a large (29-page) scan.
 
 ### Docker deployment (recommended)
 
@@ -115,14 +118,15 @@ The interactive installer detects the scanner, asks for mode and preferences, co
 | USB command timeout | 30s | `scan-button-poll` (`SCAN_CMD_TIMEOUT`, wraps `scanimage` in `detect_device`/`get_button_state`) |
 | OCR languages | `nld+eng` | `scan` (local mode only) |
 | JPEG quality | 60 | `scan` (local mode only) |
-| Photo profile | 600dpi, deflate TIFF fronts, JPEG q90 4:4:4 backs | `scan` `run_photo_scan`, settings via `ix500-profile` — see README "Photo profile" |
+| Photo profile | 600dpi; repaired JPEG q95 4:4:4 primary + deflate TIFF original + JPEG q90 back, spooled then uploaded/stacked in Immich | `scan` `run_photo_scan`, `repair-lines`, `ix500-immich-upload`; settings via `ix500-profile` — see README "Photo profile" |
 | Scratch dir | `/var/tmp` (override `TMPDIR`) | `scan` `SCRATCH_BASE` — deliberately not `/tmp`, which is often tmpfs; a big batch of ~32MB TIFFs there OOM-kills on a small host |
 
 ## Conventions
 
 - The `scan` script keeps its resolved temp dir in `WORKDIR` (not `TMPDIR`) to avoid shadowing the standard env var. The *base* it's created under is `SCRATCH_BASE` = `${TMPDIR:-/var/tmp}` — `/var/tmp`, not `/tmp`, because `/tmp` is tmpfs on many distros and a large scan's TIFF working set there is unreclaimable RAM (this is what OOM-killed a 29-page scan on a 1GB LXC).
 - `cleanup` (EXIT trap) only deletes `WORKDIR` on success or a pre-scan failure. If pages were captured and a later step failed, it renames the dir to `$SCRATCH_BASE/ix500-failed-<timestamp>/` for manual recovery (README "Recovering a failed scan"), pruning all but the newest such dir. `scan-button-poll` forwards the kept path into the failure notification by grepping `scan`'s stdout for `^Kept the scanned pages at:`.
-- Photo output is written via `write_photo_file`: convert + exiftool in `WORKDIR` (real extension, so exiftool recognises the format), copy to `.<name>.partial` in the destination, then rename. Never write straight into a library folder.
+- Photo jobs are assembled in `WORKDIR` (local disk, real extensions so exiftool recognises the format), copied to `<batch>/.<name>.partial` in the spool, then renamed. The uploader ignores dotted entries — never write a job straight into its final name.
+- The uploader never deletes a spool job until every file's Immich checksum matches the local SHA-1 (Paperless taught us an upload API "OK" isn't proof the file is safe).
 - `show_scan_log` filters the fujitsu backend's level-5 debug chatter (`read_from_buffer: nothing to do`, `buffer_isblank:`). Use it instead of a raw `cat` of the scanimage log.
 - Color/grayscale detection runs in both Paperless and local modes when enabled — it reduces upload/file size.
 - When `COLOR_DETECT=false`, all pages are converted to grayscale (no ImageMagick analysis).
