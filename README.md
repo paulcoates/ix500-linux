@@ -31,7 +31,8 @@ Without Paperless configured, scans are processed locally with ocrmypdf (Dutch +
 - **ImageMagick** (`magick`) - per-page image processing and PDF creation
 - **Ghostscript** (`gs`) - concatenates the per-page PDFs into one document
 - **bc** - floating point math for color detection
-- **exiftool** - photo profile only: writes make/model/date EXIF tags
+- **exiftool** - photo profile only: writes make/model/date EXIF tags and the sRGB ICC profile
+- an **sRGB ICC profile** - photo profile only, optional (see "Tone, resolution and colour"); Debian/Ubuntu `libgs-common`, installed with Ghostscript
 - **python3** with **numpy** + **Pillow** - `repair-lines` (both profiles; set `DOC_REPAIR_LINES=false` to scan documents without it) and `ix500-immich-upload`
 - **libnotify** (`notify-send`), **xdg-utils** (`xdg-open`), **xdg-terminal-exec** - desktop notifications
 
@@ -95,12 +96,14 @@ Per print (one sheet through the ADF), `scan` writes a *job* to
 
 | File | What |
 |---|---|
-| `<batch>_NNNN.jpg` | **Primary**: sensor lines repaired, straightened and trimmed (see below), JPEG q95 4:4:4 (or TIFF with `PHOTO_PRIMARY_FORMAT=tiff`) |
-| `<batch>_NNNN_original.tif` | The untouched 600dpi capture of the print plus a 6mm border, cropped but never resampled, lossless deflate TIFF |
-| `<batch>_NNNN_back.jpg` | The back of the print (duplex), straightened and trimmed, JPEG q90. Often carries a handwritten date or names |
-| `job.json` | Album, date, file roles, repaired column count |
+| `<batch>_NNNN.jpg` | **Primary**: sensor lines repaired, straightened and trimmed (see below), tone-corrected, downsampled to 300dpi and tagged sRGB (see "Tone, resolution and colour"), JPEG q95 4:4:4 (or TIFF with `PHOTO_PRIMARY_FORMAT=tiff`) |
+| `<batch>_NNNN_original.tif` | The untouched 600dpi capture of the print plus a 6mm border, cropped but never resampled, no tone change, no ICC profile, lossless deflate TIFF |
+| `<batch>_NNNN_back.jpg` | The back of the print (duplex), straightened and trimmed, tone, resolution and sRGB tag as the primary, JPEG q90. Often carries a handwritten date or names |
+| `job.json` | Album, date, file roles, repaired column count, `gamma`, `output_resolution`, `icc` (profile name or null) |
 
 All three get EXIF Make/Model, plus DateTimeOriginal from `PHOTO_DATE`.
+The primary and back's EXIF Software names the gamma applied, e.g.
+`ix500-linux scan (photo profile, gamma 1.7)`.
 Without a date, Immich files the photos under the day they were scanned.
 Only lossless rotation is ever applied to the original. Jobs land in the
 spool via a dotted temporary dir and a rename, and numbering continues
@@ -151,7 +154,30 @@ four corners clean, ~21s per print on the iX500 container, 673MB peak RSS.
 through the same fixed sensor pixels, so a scratch or film on the glass marks
 the same columns of every scan. On the iX500 this was developed for, those
 columns lose contrast: lighter than their neighbours on dark photos,
-darker on white paper. `repair-lines` finds narrow (≤4px) columns whose
+darker on white paper.
+
+With deskew + trim (the default) the capture is uncropped, so the lines sit
+at known distances from the paper-path centre, and the photo repair uses
+the same **template** as documents (`SENSOR_LINES_FRONT`, slid up to ±4mm
+as one pattern, matched only inside the print). Two things differ from
+documents. Evidence is split by brightness: a line's deviation flips sign,
+lighter than its neighbours in shadows and darker in highlights (measured
++12.7 levels below 30, −13.8 above 160 on the worst line), so one median
+over the whole column cancels to 1.5–5 levels and free detection found only
+3 of 5 lines on a test print. And because no single gain/offset follows
+that deviation, each line column gets its own correction curve: its
+deviation from an interpolated reference (3 good columns either side) is
+measured per brightness level down the whole print, and that curve is
+subtracted, at capture resolution. The column keeps its own detail;
+replacing it by interpolation instead smeared edges that cross a wide line
+(a beard became a ladder). The span is measured per line against
+references 0.6mm away, since in highlights a line's dip is up to ~0.8mm
+wide (8–14 columns at 600dpi, 2-column margin). On that test print every
+line's residual dropped to within the pixel noise in both dark and bright
+bands.
+
+With `PHOTO_SWCROP=true` the print's position is unknown, so it falls back
+to free detection: `repair-lines` finds narrow (≤4px) columns whose
 deviation from their neighbours is systematic and brightness-correlated
 along the full height. It checks the top and bottom halves independently,
 keeps only local maxima (so a line's echo in neighbouring columns doesn't
@@ -167,6 +193,37 @@ untouched capture is always kept as the original.
 Documents use the same repair in **template mode** (see
 [Document sensor-line repair](#document-sensor-line-repair)).
 
+**Tone, resolution and colour.** Applied to the primary and the back only,
+in this order: line repair (at capture resolution), deskew + trim, then one
+`magick` call that rotates, applies `-gamma PHOTO_GAMMA`, resizes to
+`PHOTO_OUTPUT_RESOLUTION` and encodes. Doing the curve and the resize in
+the same call keeps them at ImageMagick's internal 16-bit depth, so the
+resize averaging fills the gaps the curve opens in deep shadows. The curve
+comes after the line repair, because lifting shadows makes unrepaired lines
+much more visible. The back's blank-detection stddev is measured before the
+curve, so `PHOTO_BACK_BLANK_STDDEV` values don't depend on the gamma.
+
+- **Tone**: raw SANE output from this scanner is too dark in the midtones
+  (flash-lit skin at L\* 31–55 instead of ~60–75), while highlights are
+  fine. That's the device, not the print, so the fix is a fixed curve
+  rather than auto-levels. `PHOTO_GAMMA=1.7` is an **interim** value. A
+  per-channel curve measured from a grey-scale card will replace it.
+- **Resolution**: prints hold no detail above ~150 cycles/inch, and a
+  600→300→600 round trip differs by less than the pixel noise. Scanning at
+  600dpi still helps, because the column repair is near-lossless there, but
+  storing the primary at 600dpi only stores noise. The original keeps
+  capture resolution.
+- **Colour**: an sRGB ICC profile is *assigned* to the primary and back
+  (exiftool `-ICC_Profile<=`, no pixel change). The original is left
+  untagged: it's uncalibrated scanner data, and a tag would claim a colour
+  space it isn't in. The profile is `SRGB_ICC`, or the first found of
+  `/usr/share/color/icc/colord/sRGB.icc`,
+  `/usr/share/color/icc/ghostscript/srgb.icc` and Ghostscript's
+  `iccprofiles/srgb.icc`. On Debian/Ubuntu, `libgs-common` (pulled in by
+  `ghostscript`) provides `/usr/share/color/icc/ghostscript/srgb.icc`.
+  Without one, the scan prints a `WARNING` and goes out untagged; it never
+  fails over this.
+
 Feed prints **top edge first**, picture facing the same way as a document.
 They then come out upright with no rotation, portrait or landscape. Only
 prints wider than the feeder (~21cm) need to go in sideways with
@@ -180,10 +237,13 @@ crops to the sleeve, and the sleeve adds haze and its own scratches.
 | `PHOTO_BATCH` | today's date | Immich album name (the spool dir/file names use a sanitised copy) |
 | `PHOTO_DATE` | (none) | `YYYY`, `YYYY-MM` or `YYYY-MM-DD` → EXIF DateTimeOriginal (missing parts = 01) |
 | `PHOTO_ROTATE` | `0` | `90`/`180`/`270`, lossless, applied to all files |
-| `PHOTO_RESOLUTION` | `600` | 50–600 |
+| `PHOTO_RESOLUTION` | `600` | 50–600, capture resolution (and the original's) |
+| `PHOTO_OUTPUT_RESOLUTION` | `300` | 50–600 and ≤ `PHOTO_RESOLUTION`: primary and back are downsampled to this |
+| `PHOTO_GAMMA` | `1.7` | 0.5–3.0 midtone lift on the primary and back (`>1` brightens, `1.0` = off). Interim, pending grey-card calibration |
+| `SRGB_ICC` | (probed) | sRGB profile assigned to the primary and back. Set in the service env, not the profile |
 | `PHOTO_SOURCE` | `ADF Duplex` | or `ADF Front` to skip backs |
 | `PHOTO_REPAIR_LINES` | `true` | sensor-line repair on the primary |
-| `PHOTO_REPAIR_THRESHOLD` | `3` | detection threshold in 0–255 levels. Real lines measured 4–19 |
+| `PHOTO_REPAIR_THRESHOLD` | `3` | detection threshold in 0–255 levels. Real lines measured 4–19 (template mode: 4.5–22 per brightness band) |
 | `PHOTO_PRIMARY_FORMAT` | `jpeg` | `tiff` for a lossless primary too |
 | `PHOTO_SWCROP` | `false` | `true` = the scanner's own axis-aligned crop instead of deskew + trim |
 | `PHOTO_BGCOLOR` / `PHOTO_OVERSCAN` | `Default` / `On` | scanner background/overscan options |

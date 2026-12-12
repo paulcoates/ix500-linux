@@ -3,6 +3,7 @@
 
 usage: repair-lines IN.tiff OUT.tiff [--threshold N] [--max-width N] [--roi x0,y0,x1,y1]
        repair-lines IN.tiff OUT.tiff --lines MM,MM,... [--search MM]
+       repair-lines IN.tiff OUT.tiff --lines MM,... --evidence banded --fix curve [--roi ...]
 
 A sheet-fed scanner reads every page through the same fixed line of sensor
 pixels, so a scratch, film or speck on the glass marks the *same columns*
@@ -32,6 +33,21 @@ across +/- --search mm to find the page's offset; only columns at the
 matched positions are ever touched. Each position's contribution to the
 match is capped, so one strong printed rule can't outvote the pattern, and
 columns far stronger than any sensor line (--max-strength) are ignored.
+With --roi the positions stay relative to the centre of the whole image
+(the scanner's paper-path centre on an uncropped capture), not the ROI's.
+
+Photos (--evidence banded --fix curve): a photo has little blank paper to
+measure on, and the contrast loss makes a line *lighter* than its
+neighbours in shadows and *darker* in highlights, so a median over the
+whole column cancels to almost nothing. Banded evidence takes the median
+deviation separately per neighbour-brightness band and keeps the largest.
+A single gain/offset per column can't follow that deviation exactly
+either, so --fix curve measures, for every column of a matched line (grown
+over its weaker shoulders), its deviation from the good columns either side
+as a smooth function of brightness, and subtracts that: the column keeps
+its own detail. (--fix interp instead replaces the columns by interpolation
+from the neighbours; it smears any edge running through a wide line, so
+it's not the default anywhere.)
 
 Prints one line per repaired group and a final `Repaired N column(s)`;
 writes OUT even when nothing needed repairing.
@@ -50,6 +66,7 @@ EDGE_FRAC = 0.02   # ignore columns within 2% of either image edge — the
                    # print's own edge and any background sliver left by the
                    # crop look exactly like a full-height line
 LUMA = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+BANDS = ((0, 30), (30, 80), (80, 160), (160, 256))   # banded evidence: neighbour luma
 
 
 def block_means(img):
@@ -108,24 +125,41 @@ def main():
                     help="template mode: lines that must be evident before anything is repaired")
     ap.add_argument("--max-strength", type=float, default=40.0,
                     help="template mode: ignore columns stronger than this (printed rules, not sensor lines)")
+    ap.add_argument("--evidence", choices=("paper", "banded"), default="paper",
+                    help="template mode: paper = median darkening of blank paper (documents); "
+                         "banded = per neighbour-brightness band, largest |median| (photos)")
+    ap.add_argument("--fix", choices=("fit", "curve", "interp"), default="fit",
+                    help="fit = invert a per-column gain/offset; curve = subtract a per-column "
+                         "brightness-dependent deviation (photos); interp = replace the line by "
+                         "interpolation from good neighbouring columns (curve/interp: template mode)")
+    ap.add_argument("--interp-ref", type=int, default=3,
+                    help="--fix curve/interp: good columns averaged on each side")
     ap.add_argument("--dpi", type=float, help="override the resolution read from the file")
     ap.add_argument("--dry-run", action="store_true", help="report only, don't write")
     args = ap.parse_args()
     args.lines = [float(v) for v in args.lines.split(",") if v.strip()] if args.lines else None
     args.shift = None                           # template mode: page offset, fixed in pass 1
+    if args.fix != "fit" and not args.lines:
+        ap.error(f"--fix {args.fix} needs --lines (template mode)")
 
     im = Image.open(args.src)
     info = {k: v for k, v in im.info.items() if k in ("dpi",)}
     dpi = args.dpi or (info.get("dpi") or (600, 600))[0] or 600
     full = np.asarray(im.convert("RGB")).copy()
     img = full                                  # a view: repairs land in `full`
+    args.centre = full.shape[1] / 2             # template positions: whole-image centre
     if args.roi:
         x0, y0, x1, y1 = (int(v) for v in args.roi.split(","))
         img = full[max(0, y0):y1, max(0, x0):x1]
+        args.centre -= max(0, x0)               # ...in ROI coordinates
 
     # Several passes: closely spaced lines (this scanner has a cluster of
     # them ~20mm left of centre) mask each other's reference columns, so the
     # weaker ones only stand out once the strongest are fixed.
+    # curve/interp correct a whole measured span in one go; a second pass
+    # would only chase the correction's own edges.
+    if args.fix != "fit":
+        args.passes = 1
     total = set()
     for n in range(1, args.passes + 1):
         fixed = repair_pass(img, args, dpi, n)
@@ -188,33 +222,83 @@ def paper_evidence(gray, args):
     return ev, ok
 
 
+def banded_evidence(gray, args):
+    """Template mode, photos: each column's deviation from its neighbours,
+    median per neighbour-brightness band (BANDS); keeps the largest |median|.
+
+    The contrast loss flips the deviation's sign between shadows and
+    highlights, so one median over the whole column cancels; per band it
+    doesn't. Bands with too few rows are skipped. Columns stronger than
+    --max-strength in any band are dropped (picture edges, not sensor lines).
+
+    Returns (evidence, strict evidence). The strict one, used only to find
+    the pattern's offset, requires the line in the top and the bottom half
+    independently (same sign, the weaker counts): a sensor line runs the
+    full height, picture content (a lattice of vertical bars, say) rarely
+    does. Once the offset is known, the full-height evidence decides which
+    lines to repair, so weak lines at known positions aren't lost.
+    """
+    half = gray.shape[0] // 2
+    a, b = _banded(gray[:half], args), _banded(gray[half:], args)
+    strict = np.where(np.sign(a) == np.sign(b), np.sign(a) * np.minimum(np.abs(a), np.abs(b)), 0)
+    return _banded(gray, args), strict
+
+
+def _banded(gray, args):
+    w = gray.shape[1]
+    ev = np.zeros(w, dtype=np.float32)
+    x = np.arange(REF, w - REF)
+    n = (gray[:, x - REF] + gray[:, x + REF]) / 2
+    d = gray[:, x] - n
+    best = np.zeros(len(x), dtype=np.float32)
+    strong = np.zeros(len(x), dtype=bool)
+    for lo, hi in BANDS:
+        s = (n >= lo) & (n < hi)
+        enough = s.sum(0) >= max(20, 0.05 * gray.shape[0])
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)      # empty bands
+            med = np.nanmedian(np.where(s, d, np.nan), axis=0)
+        med = np.where(enough, np.nan_to_num(med), 0)
+        strong |= np.abs(med) >= args.max_strength
+        best = np.where(np.abs(med) > np.abs(best), med, best)
+    ev[x] = np.where(strong, 0, best)
+    return ev
+
+
 def detect_template(blocks, args, w, dpi):
     gray = blocks @ LUMA
-    ev, _ = paper_evidence(gray, args)
+    ev, strict = (banded_evidence if args.evidence == "banded" else paper_evidence)(gray, args)
     excess = np.abs(ev)
+    match = excess                              # what the pattern slide scores
+    if args.evidence == "banded":
+        # Busy picture content lifts the largest band median everywhere; a
+        # sensor line stands out from its local baseline, content doesn't.
+        match = np.abs(strict)
+        match = np.maximum(match - running_median(match), 0)
     score = excess
     edge = max(48, int(w * EDGE_FRAC))
-    excess[:edge] = 0
-    excess[w - edge:] = 0
+    for arr in (excess, match):
+        arr[:edge] = 0
+        arr[w - edge:] = 0
     px = dpi / 25.4
     tol = max(2, int(round(args.tolerance * px)))
     cap = 4 * args.threshold
 
-    def peak(x):
+    def peak(x, arr=excess):
         c = int(round(x))
         if c - tol < 0 or c + tol >= w:
             return None
-        return c - tol + int(np.argmax(excess[c - tol:c + tol + 1]))
+        return c - tol + int(np.argmax(arr[c - tol:c + tol + 1]))
 
-    expected = [w / 2 + mm * px for mm in args.lines]
+    expected = [args.centre + mm * px for mm in args.lines]
     if args.shift is None:
         # Slide the whole pattern; score = number of evident lines, then the
         # (capped) total evidence, then the smallest offset.
         best = None
         span = int(round(args.search * px))
         for d in range(-span, span + 1):
-            hits = [p for p in (peak(x + d) for x in expected) if p is not None]
-            vals = [excess[p] for p in hits]
+            hits = [p for p in (peak(x + d, match) for x in expected) if p is not None]
+            vals = [match[p] for p in hits]
             key = (sum(e > args.threshold for e in vals), sum(min(e, cap) for e in vals), -abs(d))
             if best is None or key > best[0]:
                 best = (key, d)
@@ -230,16 +314,111 @@ def detect_template(blocks, args, w, dpi):
         return [], score
 
     groups = []
-    for x in expected:
+    for x in sorted(expected):                 # group merging below needs left-to-right
         p = peak(x + args.shift)
         if p is None or excess[p] <= args.threshold:
             continue
-        x0, x1 = grow(score, p, args, w)
+        x0, x1 = line_span(gray, p, args, dpi) if args.fix != "fit" else grow(score, p, args, w)
         if groups and x0 <= groups[-1][1] + 1:
             groups[-1] = (groups[-1][0], max(groups[-1][1], x1))
         else:
             groups.append((x0, x1))
     return groups, score
+
+
+def line_span(gray, p, args, dpi):
+    """--fix curve/interp: the columns around a matched line at p to correct.
+
+    In highlights a line's dip is much wider (up to ~0.8mm) than in shadows,
+    and REF-near evidence can't see its shoulders: their own reference
+    columns lie inside it. So measure each column against a straight line
+    between 4-column references 0.6mm either side, median per brightness
+    band, and take the contiguous run around p where the largest |median|
+    exceeds max(15% of the peak, --threshold), capped at --max-width.
+    """
+    w = gray.shape[1]
+    far = round(0.6 * dpi / 25.4)
+    if p - far - 4 < 0 or p + far + 4 > w:
+        return p, p
+    left = gray[:, p - far - 3:p - far + 1].mean(axis=1)
+    right = gray[:, p + far:p + far + 4].mean(axis=1)
+    xl, xr = p - far - 1.5, p + far + 1.5
+    xs = range(p - far + 1, p + far)
+    meds = np.full((len(xs), len(BANDS)), np.nan, dtype=np.float32)
+    for i, x in enumerate(xs):
+        t = (x - xl) / (xr - xl)
+        n = (1 - t) * left + t * right
+        d = gray[:, x] - n
+        for j, (lo, hi) in enumerate(BANDS):
+            s = (n >= lo) & (n < hi)
+            if s.sum() >= max(20, 0.05 * gray.shape[0]):
+                meds[i, j] = np.median(d[s])
+    # Picture content offsets a whole band across the window; a line is local.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)          # unusable bands
+        meds -= np.nanmedian(meds, axis=0)
+        prof = dict(zip(xs, np.nan_to_num(np.nanmax(np.abs(meds), axis=1))))
+    peak = max(prof[x] for x in range(p - 1, p + 2))
+    floor = max(0.15 * peak, args.threshold)
+    x0 = x1 = p
+    while x0 - 1 in prof and prof[x0 - 1] > floor and x1 - x0 + 1 < args.max_width:
+        x0 -= 1
+    while x1 + 1 in prof and prof[x1 + 1] > floor and x1 - x0 + 1 < args.max_width:
+        x1 += 1
+    return x0, x1
+
+
+def interpolate(img, x0, x1, k):
+    """Replace columns x0..x1 by linear interpolation, per row and channel,
+    between the means of the k columns either side."""
+    left = img[:, x0 - k:x0].astype(np.float32).mean(axis=1)
+    right = img[:, x1 + 1:x1 + 1 + k].astype(np.float32).mean(axis=1)
+    xl, xr = x0 - (k + 1) / 2, x1 + (k + 1) / 2
+    for x in range(x0, x1 + 1):
+        t = (x - xl) / (xr - xl)
+        img[:, x] = np.clip(np.rint((1 - t) * left + t * right), 0, 255).astype(np.uint8)
+
+
+def curve_fix(img, x0, x1, k, nbins=16):
+    """Correct columns x0..x1 in place, keeping each column's own detail.
+
+    Reference per row = linear interpolation between the means of the k
+    good columns either side. Per column and channel, the median deviation
+    from it in each of nbins brightness bins (block-averaged rows) gives a
+    smooth deviation curve f(brightness); empty bins are interpolated, the
+    curve lightly smoothed, then obs - f(reference brightness) is written.
+    """
+    left = img[:, x0 - k:x0].astype(np.float32).mean(axis=1)
+    right = img[:, x1 + 1:x1 + 1 + k].astype(np.float32).mean(axis=1)
+    xl, xr = x0 - (k + 1) / 2, x1 + (k + 1) / 2
+    h = img.shape[0] - img.shape[0] % BLOCK
+    edges = np.linspace(0, 256, nbins + 1)
+    mids = (edges[:-1] + edges[1:]) / 2
+    out = {}
+    for x in range(x0, x1 + 1):
+        t = (x - xl) / (xr - xl)
+        n = (1 - t) * left + t * right                          # (H, 3)
+        obs = img[:, x].astype(np.float32)
+        nb = n[:h].reshape(-1, BLOCK, 3).mean(axis=1)
+        lb = nb @ LUMA
+        d = obs[:h].reshape(-1, BLOCK, 3).mean(axis=1) - nb
+        f = np.full((nbins, 3), np.nan, dtype=np.float32)
+        for i in range(nbins):
+            s = (lb >= edges[i]) & (lb < edges[i + 1])
+            if s.sum() >= 15:
+                f[i] = np.median(d[s], axis=0)
+        ok = ~np.isnan(f[:, 0])
+        if ok.sum() < 2:
+            continue
+        ln = n @ LUMA
+        newcol = np.empty_like(obs)
+        for c in range(3):
+            fc = np.interp(mids, mids[ok], f[ok, c])
+            fc = np.convolve(np.pad(fc, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+            newcol[:, c] = obs[:, c] - np.interp(ln, mids, fc)
+        out[x] = np.clip(np.rint(newcol), 0, 255).astype(np.uint8)
+    for x, v in out.items():                    # after measuring, so columns don't feed each other
+        img[:, x] = v
 
 
 def detect(blocks, args, w):
@@ -277,6 +456,20 @@ def repair_pass(img, args, dpi, n):
     changed = set()
     for x0, x1 in groups:
         width = x1 - x0 + 1
+        if args.fix != "fit":
+            # Margin either side (2 columns at 600dpi) for the line's faint
+            # tail below line_span's floor.
+            margin = max(1, round(dpi / 300))
+            x0, x1 = x0 - margin, x1 + margin
+            k = args.interp_ref
+            if x0 - k < 0 or x1 + k >= w:
+                continue
+            (curve_fix if args.fix == "curve" else interpolate)(img, x0, x1, k)
+            changed.update(range(x0, x1 + 1))
+            mm = ((x0 + x1) / 2 - args.centre) / dpi * 25.4
+            print(f"  pass {n}: x={x0}-{x1} ({mm:+.1f}mm from centre) strength={score[x0:x1 + 1].max():.1f} "
+                  f"[{args.fix}, refs {k} col(s) each side]")
+            continue
         if width > args.max_width:
             print(f"  pass {n}: skipped x={x0}-{x1} (width {width} > {args.max_width}, likely image content)")
             continue

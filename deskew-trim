@@ -15,9 +15,10 @@ reaches), then fitted with a minimum-area rectangle:
 With --crop-only, OUT is instead SRC cropped to the print's axis-aligned
 bounds plus --margin-mm, *without* resampling — the untouched archival
 original, keeping the print's real edges and a strip of background. (The
-photo pipeline then line-repairs that crop and runs the full deskew-trim on
-it; the margin must stay wider than the print's shadow so the background
-colour can still be sampled.)
+photo pipeline runs the full deskew-trim on the line-repaired *uncropped*
+capture, not on this crop: with only a few mm of background the outline
+can swallow the lighter strip above/below the print, and the refinement
+then finds no edge.)
 
 --size WxH (mm, e.g. the front's measured size when trimming the back of the
 same print): a side with no clear edge — typical for a white print back on

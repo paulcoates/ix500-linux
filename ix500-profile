@@ -22,6 +22,8 @@
 #   PHOTO_DATE               YYYY | YYYY-MM | YYYY-MM-DD → EXIF DateTimeOriginal
 #   PHOTO_ROTATE             0 | 90 | 180 | 270              (default: 0)
 #   PHOTO_RESOLUTION         50-600                          (default: 600)
+#   PHOTO_OUTPUT_RESOLUTION  50-600, <= PHOTO_RESOLUTION — primary + back (default: 300)
+#   PHOTO_GAMMA              0.5-3.0 midtone lift, primary + back, 1.0 = off (default: 1.7)
 #   PHOTO_SOURCE             "ADF Duplex" | "ADF Front"      (default: ADF Duplex)
 #   PHOTO_BGCOLOR            Default | White | Black         (default: Default)
 #   PHOTO_OVERSCAN           Default | On | Off              (default: On)
@@ -38,7 +40,8 @@ set -e
 PROFILE_FILE="${PROFILE_FILE:-/var/lib/ix500-linux/profile.env}"
 KEYS=(PROFILE PHOTO_BATCH PHOTO_DATE PHOTO_ROTATE PHOTO_RESOLUTION PHOTO_SOURCE
       PHOTO_BGCOLOR PHOTO_OVERSCAN PHOTO_BACK_BLANK_STDDEV PHOTO_REPAIR_LINES
-      PHOTO_REPAIR_THRESHOLD PHOTO_PRIMARY_FORMAT PHOTO_SWCROP KEEP_RAW KEEP_RAW_COUNT
+      PHOTO_REPAIR_THRESHOLD PHOTO_PRIMARY_FORMAT PHOTO_SWCROP PHOTO_GAMMA
+      PHOTO_OUTPUT_RESOLUTION KEEP_RAW KEEP_RAW_COUNT
       DOC_REPAIR_LINES DOC_REPAIR_THRESHOLD SENSOR_LINES_FRONT SENSOR_LINES_BACK)
 
 usage() {
@@ -59,7 +62,8 @@ check_value() {
     case "$k" in
         PROFILE)          [[ "$v" =~ ^(document|photo)$ ]] ;;
         PHOTO_ROTATE)     [[ "$v" =~ ^(0|90|180|270)$ ]] ;;
-        PHOTO_RESOLUTION) [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 600 )) ;;
+        PHOTO_RESOLUTION|PHOTO_OUTPUT_RESOLUTION) [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 600 )) ;;
+        PHOTO_GAMMA)      [[ "$v" =~ ^[0-9]*\.?[0-9]+$ ]] && awk -v g="$v" 'BEGIN { exit !(g >= 0.5 && g <= 3.0) }' ;;
         PHOTO_SOURCE)     [[ "$v" =~ ^(ADF\ Duplex|ADF\ Front)$ ]] ;;
         PHOTO_BGCOLOR)    [[ "$v" =~ ^(Default|White|Black)$ ]] ;;
         PHOTO_OVERSCAN)   [[ "$v" =~ ^(Default|On|Off)$ ]] ;;
@@ -101,6 +105,7 @@ show() {
     local PROFILE="" PHOTO_BATCH="" PHOTO_DATE="" PHOTO_ROTATE="" PHOTO_RESOLUTION="" \
           PHOTO_SOURCE="" PHOTO_BGCOLOR="" PHOTO_OVERSCAN="" PHOTO_BACK_BLANK_STDDEV="" \
           PHOTO_REPAIR_LINES="" PHOTO_REPAIR_THRESHOLD="" PHOTO_PRIMARY_FORMAT="" PHOTO_SWCROP="" \
+          PHOTO_GAMMA="" PHOTO_OUTPUT_RESOLUTION="" \
           KEEP_RAW="" KEEP_RAW_COUNT="" DOC_REPAIR_LINES="" DOC_REPAIR_THRESHOLD="" \
           SENSOR_LINES_FRONT="" SENSOR_LINES_BACK=""
     # shellcheck source=/dev/null
@@ -117,6 +122,8 @@ show() {
         echo "  PHOTO_DATE              = ${PHOTO_DATE:-<none — uploaded tagged date-is-wrong>}"
         echo "  PHOTO_ROTATE            = ${PHOTO_ROTATE:-0}"
         echo "  PHOTO_RESOLUTION        = ${PHOTO_RESOLUTION:-600}"
+        echo "  PHOTO_OUTPUT_RESOLUTION = ${PHOTO_OUTPUT_RESOLUTION:-300} (primary + back)"
+        echo "  PHOTO_GAMMA             = ${PHOTO_GAMMA:-1.7} (primary + back; interim, pending grey-card calibration)"
         echo "  PHOTO_SOURCE            = ${PHOTO_SOURCE:-ADF Duplex}"
         echo "  PHOTO_BGCOLOR           = ${PHOTO_BGCOLOR:-Default}"
         echo "  PHOTO_OVERSCAN          = ${PHOTO_OVERSCAN:-On}"

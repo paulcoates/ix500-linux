@@ -161,6 +161,12 @@ show_scan_log() {
     grep -v -e "buffer_isblank:" -e "read_from_buffer: nothing to do" -e '^$' "$SCAN_LOG" || true
 }
 
+# Known sensor-line positions, mm from the paper-path centre (negative =
+# left), for `repair-lines --lines`. Used by the document line repair and by
+# the photo profile (front sensor only).
+SENSOR_LINES_FRONT="${SENSOR_LINES_FRONT--56.0,-24.1,-21.8,-19.8,-11.4,27.5}"
+SENSOR_LINES_BACK="${SENSOR_LINES_BACK-}"
+
 # ---------------------------------------------------------------------------
 # Photo profile
 # ---------------------------------------------------------------------------
@@ -175,11 +181,16 @@ show_scan_log() {
 # Per print (one sheet through the ADF) it produces a *job* of up to three
 # files, which `ix500-immich-upload` later uploads and stacks in Immich:
 #   <batch>_NNNN.jpg            primary: sensor lines repaired (repair-lines),
-#                               JPEG q95 4:4:4 (or TIFF, PHOTO_PRIMARY_FORMAT)
+#                               straightened, tone-corrected (PHOTO_GAMMA),
+#                               downsampled to PHOTO_OUTPUT_RESOLUTION, tagged
+#                               sRGB; JPEG q95 4:4:4 (or TIFF, PHOTO_PRIMARY_FORMAT)
 #   <batch>_NNNN_original.tif   the untouched 600dpi capture, lossless TIFF
 #   <batch>_NNNN_back.jpg       the back of the print (duplex) — backs often
-#                               carry a handwritten date or names
-# Only rotation (lossless) and EXIF tags are applied to the original.
+#                               carry a handwritten date or names; same tone,
+#                               resolution and sRGB tag as the primary
+# Only rotation (lossless) and EXIF tags are applied to the original — no
+# tone curve, no resampling, and no ICC profile: it's uncalibrated scanner
+# data, and an sRGB tag would claim a colour space it isn't in.
 #
 # Jobs are written to PHOTO_SPOOL_DIR/<batch>/<batch>_NNNN/ via a dotted
 # temp dir + rename, so the uploader never sees a half-written job. The
@@ -202,23 +213,50 @@ normalise_photo_date() {
     echo "$y:$m:$dd 00:00:00"
 }
 
+# sRGB ICC profile to *assign* (not convert to) on the primary and back:
+# SRGB_ICC, else the first of the usual install locations. Prints the path,
+# or nothing if there's none — the scan then just goes out untagged.
+find_srgb_icc() {
+    local f
+    for f in "${SRGB_ICC:-}" /usr/share/color/icc/colord/sRGB.icc \
+             /usr/share/color/icc/sRGB.icc /usr/share/color/icc/ghostscript/srgb.icc \
+             /usr/share/ghostscript/iccprofiles/srgb.icc /usr/share/ghostscript/*/iccprofiles/srgb.icc; do
+        [ -n "$f" ] && [ -r "$f" ] && { echo "$f"; return; }
+    done
+    return 0                                    # none: untagged, never a failed scan
+}
+
 # Render one page into a job file: lossless rotation, encode, EXIF tags.
+# role = primary | original | back. The primary and the back also get the
+# tone curve (PHOTO_GAMMA) and the downsample to PHOTO_OUTPUT_RESOLUTION,
+# both in the same magick call as the encode — at IM's internal 16-bit
+# depth, so the resize averaging fills the gaps the curve opens in deep
+# shadows — and the sRGB tag (exiftool, assigned, pixels unchanged). The
+# original keeps capture resolution and pixels, untagged.
 # No ImageDescription — Immich shows that as the photo's description, which
 # is better left free for the user's own notes.
 render_photo() {
-    local src="$1" dst="$2" kind="$3"
-    local -a rot=() exif=()
+    local src="$1" dst="$2" kind="$3" role="$4"
+    local -a rot=() tone=() exif=()
+    local res="$P_RES" software="ix500-linux scan (photo profile)"
     [ "$P_ROTATE" != 0 ] && rot=(-rotate "$P_ROTATE")
+    if [ "$role" != original ]; then
+        [ "$P_GAMMA_ON" = true ] && tone=(-gamma "$P_GAMMA")
+        [ "$P_OUT_RES" -lt "$P_RES" ] && tone+=(-resize "$P_RESIZE_PCT%")
+        res="$P_OUT_RES"
+        software="ix500-linux scan (photo profile, gamma $P_GAMMA)"
+    fi
     case "$kind" in
-        tiff)   magick "$src" "${rot[@]}" -depth 8 -units PixelsPerInch -density "$P_RES" \
+        tiff)   magick "$src" "${rot[@]}" "${tone[@]}" -depth 8 -units PixelsPerInch -density "$res" \
                     -compress Zip -define tiff:predictor=2 "$dst" ;;
-        jpeg95) magick "$src" "${rot[@]}" -units PixelsPerInch -density "$P_RES" \
+        jpeg95) magick "$src" "${rot[@]}" "${tone[@]}" -units PixelsPerInch -density "$res" \
                     -sampling-factor 4:4:4 -quality 95 "$dst" ;;
-        jpeg90) magick "$src" "${rot[@]}" -units PixelsPerInch -density "$P_RES" \
+        jpeg90) magick "$src" "${rot[@]}" "${tone[@]}" -units PixelsPerInch -density "$res" \
                     -sampling-factor 4:4:4 -quality 90 "$dst" ;;
     esac
-    exif=(-Make=Fujitsu "-Model=ScanSnap iX500" "-Software=ix500-linux scan (photo profile)")
+    exif=(-Make=Fujitsu "-Model=ScanSnap iX500" "-Software=$software")
     [ -n "$P_EXIF_DATE" ] && exif+=("-DateTimeOriginal=$P_EXIF_DATE" "-CreateDate=$P_EXIF_DATE")
+    [ "$role" != original ] && [ -n "$P_ICC" ] && exif+=("-ICC_Profile<=$P_ICC")
     exiftool -q -q -overwrite_original "${exif[@]}" "$dst"
     chmod 644 "$dst"
 }
@@ -235,6 +273,14 @@ run_photo_scan() {
     P_REPAIR="${PHOTO_REPAIR_LINES:-true}"
     P_REPAIR_THRESHOLD="${PHOTO_REPAIR_THRESHOLD:-3}"
     P_PRIMARY_FORMAT="${PHOTO_PRIMARY_FORMAT:-jpeg}"
+    # Tone: raw SANE output is too dark in the midtones on this scanner (all
+    # prints, not one), so a fixed curve, not auto-levels. Interim: to be
+    # replaced by a per-channel curve measured from a grey-scale card — keep
+    # it applied only in render_photo. 1.0 = off.
+    P_GAMMA="${PHOTO_GAMMA:-1.7}"
+    # Primary + back resolution. Prints hold nothing above ~150 cycles/inch,
+    # so 600dpi only stores noise; the original stays at PHOTO_RESOLUTION.
+    P_OUT_RES="${PHOTO_OUTPUT_RESOLUTION:-300}"
     # Scanner-side auto-crop. Off (default) = keep the scanner background
     # around the print so deskew-trim can straighten + trim it precisely;
     # on = the scanner's own axis-aligned crop, no deskew (older behaviour).
@@ -272,6 +318,23 @@ run_photo_scan() {
         *) echo "Error: PHOTO_PRIMARY_FORMAT '$P_PRIMARY_FORMAT' must be jpeg or tiff"; exit 1 ;; esac
     [[ "$P_REPAIR_THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
         || { echo "Error: PHOTO_REPAIR_THRESHOLD '$P_REPAIR_THRESHOLD' must be a number"; exit 1; }
+    if ! [[ "$P_GAMMA" =~ ^[0-9]*\.?[0-9]+$ ]] \
+       || ! awk -v g="$P_GAMMA" 'BEGIN { exit !(g >= 0.5 && g <= 3.0) }'; then
+        echo "Error: PHOTO_GAMMA '$P_GAMMA' must be a decimal 0.5-3.0 (1.0 = no change)"; exit 1
+    fi
+    if ! [[ "$P_OUT_RES" =~ ^[0-9]+$ ]] || (( P_OUT_RES < 50 || P_OUT_RES > 600 || P_OUT_RES > P_RES )); then
+        echo "Error: PHOTO_OUTPUT_RESOLUTION '$P_OUT_RES' must be 50-600 and <= PHOTO_RESOLUTION ($P_RES)"; exit 1
+    fi
+    P_GAMMA_ON=$(awk -v g="$P_GAMMA" 'BEGIN { print (g == 1 ? "false" : "true") }')
+    P_RESIZE_PCT=$(awk -v o="$P_OUT_RES" -v c="$P_RES" 'BEGIN { printf "%.6g", 100 * o / c }')
+    P_ICC=$(find_srgb_icc)
+    P_ICC_NAME=""
+    if [ -n "$P_ICC" ]; then
+        P_ICC_NAME=$(exiftool -q -q -s3 -ProfileDescription "$P_ICC" 2>/dev/null || true)
+        P_ICC_NAME="${P_ICC_NAME:-$(basename "$P_ICC")}"
+    else
+        echo "WARNING: no sRGB ICC profile found (set SRGB_ICC) — primary and back will be untagged"
+    fi
     if [ -n "$PHOTO_DATE" ]; then
         P_EXIF_DATE=$(normalise_photo_date "$PHOTO_DATE") \
             || { echo "Error: PHOTO_DATE '$PHOTO_DATE' must be YYYY, YYYY-MM or YYYY-MM-DD"; exit 1; }
@@ -289,7 +352,7 @@ run_photo_scan() {
     mkdir -p "$batchdir"
 
     echo "Profile: photo"
-    echo "Scanning photos ($P_SOURCE, ${P_RES}dpi, rotate $P_ROTATE, batch '$P_BATCH')..."
+    echo "Scanning photos ($P_SOURCE, ${P_RES}dpi, output ${P_OUT_RES}dpi, gamma $P_GAMMA, rotate $P_ROTATE, batch '$P_BATCH')..."
     SCAN_LOG="$WORKDIR/.scanimage.log"
     SANE_DEBUG_FUJITSU=5 scanimage --device "$DEVICE" \
         --format=tiff \
@@ -361,12 +424,22 @@ run_photo_scan() {
             fi
         fi
 
-        # Sensor-line repair (see repair-lines).
+        # Sensor-line repair (see repair-lines), on the full capture at
+        # capture resolution. On an uncropped capture (the default) the lines
+        # sit at known mm from the paper-path centre, so use the template:
+        # free detection misses most of them on photos. The deviation flips
+        # sign between shadows and highlights, so the evidence is split by
+        # brightness, and each line column is corrected by its own measured
+        # brightness curve (interpolating over it smears edges).
+        # With the scanner's own crop the centre is unknown: free detection.
         rep_cols=0
         primary_src="$front"
+        local -a rep_mode=()
+        [ "$P_SWCROP" = no ] && [ -n "$SENSOR_LINES_FRONT" ] && rep_mode=(--dpi "$P_RES" \
+            --lines="$SENSOR_LINES_FRONT" --evidence banded --fix curve --max-width $(( (P_RES * 9 + 127) / 254 )))
         if [ "$P_REPAIR" = true ]; then
-            if rep_out=$(python3 "$SCRIPT_DIR/repair-lines" --threshold "$P_REPAIR_THRESHOLD" "${roi_args[@]}" \
-                             "$front" "$job/.repaired.tif" 2>&1); then
+            if rep_out=$(python3 "$SCRIPT_DIR/repair-lines" --threshold "$P_REPAIR_THRESHOLD" "${rep_mode[@]}" \
+                             "${roi_args[@]}" "$front" "$job/.repaired.tif" 2>&1); then
                 rep_cols=$(echo "$rep_out" | sed -n 's/^Repaired \([0-9]*\) column.*/\1/p')
                 echo "$rep_out" | grep -v '^Repaired ' | sed "s/^ */  $name repair: /"
                 primary_src="$job/.repaired.tif"
@@ -395,39 +468,43 @@ run_photo_scan() {
         fi
 
         if [ "$P_PRIMARY_FORMAT" = tiff ]; then
-            primary="$name.tif"; render_photo "$primary_src" "$job/$primary" tiff
+            primary="$name.tif"; render_photo "$primary_src" "$job/$primary" tiff primary
         else
-            primary="$name.jpg"; render_photo "$primary_src" "$job/$primary" jpeg95
+            primary="$name.jpg"; render_photo "$primary_src" "$job/$primary" jpeg95 primary
         fi
-        render_photo "$orig_src" "$job/${name}_original.tif" tiff
+        render_photo "$orig_src" "$job/${name}_original.tif" tiff original
 
         backfile=""
         if [ -n "$back" ]; then
+            # Measured on the uncorrected back, so PHOTO_BACK_BLANK_STDDEV
+            # values don't depend on PHOTO_GAMMA.
             sd=$(magick "$back_src" -shave 5%x5% -colorspace Gray -format '%[fx:standard_deviation]' info:)
             if [ -n "$PHOTO_BACK_BLANK_STDDEV" ] && (( $(echo "$sd < $PHOTO_BACK_BLANK_STDDEV" | bc -l) )); then
                 mkdir -p "$batchdir/blank-backs"
-                render_photo "$back_src" "$job/${name}_back.jpg" jpeg90
+                render_photo "$back_src" "$job/${name}_back.jpg" jpeg90 back
                 mv "$job/${name}_back.jpg" "$batchdir/blank-backs/"
                 parked=$((parked + 1))
                 echo "  $name back: stddev=$sd (< $PHOTO_BACK_BLANK_STDDEV — parked in blank-backs/, not uploaded)"
             else
                 backfile="${name}_back.jpg"
-                render_photo "$back_src" "$job/$backfile" jpeg90
+                render_photo "$back_src" "$job/$backfile" jpeg90 back
                 echo "  $name back: stddev=$sd"
             fi
         fi
         rm -f "$job"/.orig.tif "$job"/.repaired.tif "$job"/.primary.tif "$job"/.back.tif
 
         python3 - "$job/job.json" "$name" "$P_ALBUM" "$P_BATCH" "$n" "$P_EXIF_DATE" \
-                  "$primary" "${name}_original.tif" "$backfile" "${rep_cols:-0}" <<'PY'
+                  "$primary" "${name}_original.tif" "$backfile" "${rep_cols:-0}" \
+                  "$P_GAMMA" "$P_OUT_RES" "$P_ICC_NAME" <<'PY'
 import json, sys, datetime
-f, name, album, batch, num, exif_date, primary, original, back, cols = sys.argv[1:]
+f, name, album, batch, num, exif_date, primary, original, back, cols, gamma, out_res, icc = sys.argv[1:]
 json.dump({
     "name": name, "album": album, "batch": batch, "number": int(num),
     "scanned_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
     "photo_date": exif_date or None,
     "files": {"primary": primary, "original": original, "back": back or None},
     "repaired_columns": int(cols),
+    "gamma": float(gamma), "output_resolution": int(out_res), "icc": icc or None,
 }, open(f, "w"), indent=2)
 PY
         # Into the spool atomically: copy to a dotted dir, then rename.
@@ -520,8 +597,6 @@ keep_raw_pages "$WORKDIR"/page-*.tiff
 # on the mismatched pages.)
 DOC_REPAIR_LINES="${DOC_REPAIR_LINES:-true}"
 DOC_REPAIR_THRESHOLD="${DOC_REPAIR_THRESHOLD:-1.5}"
-SENSOR_LINES_FRONT="${SENSOR_LINES_FRONT--56.0,-24.1,-21.8,-19.8,-11.4,27.5}"
-SENSOR_LINES_BACK="${SENSOR_LINES_BACK-}"
 
 repair_doc_page() {
     local page="$1" lines="$2" out
