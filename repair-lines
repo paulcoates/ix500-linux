@@ -326,7 +326,7 @@ def detect_template(blocks, args, w, dpi):
             groups[-1] = (groups[-1][0], max(groups[-1][1], x1))
         else:
             groups.append((x0, x1))
-    return groups, ev
+    return groups, ev if args.evidence == "paper" and args.fix == "fit" else score
 
 
 def line_span(gray, p, args, dpi):
@@ -476,7 +476,7 @@ def repair_pass(img, args, dpi, n):
         if width > args.max_width:
             print(f"  pass {n}: skipped x={x0}-{x1} (width {width} > {args.max_width}, likely image content)")
             continue
-        if args.lines:
+        if args.lines and args.evidence == "paper":
             # Correct only paper-like pixels. Fitting a gain across text or
             # interpolating from adjacent columns can erase narrow strokes.
             for x in range(x0, x1 + 1):
