@@ -215,7 +215,10 @@ def paper_evidence(gray, args):
     with np.errstate(all="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN columns
         med = np.nanmedian(dm, axis=0)
-        agree = np.nanmean(np.sign(dm) == np.sign(med)[None, :], axis=0)
+        # Comparing NaN to a sign yields False, so mask excluded text
+        # blocks again before averaging agreement over paper alone.
+        same_sign = np.sign(dm) == np.sign(med)[None, :]
+        agree = np.nanmean(np.where(bg, same_sign, np.nan), axis=0)
     good = enough & (agree > 0.7) & (np.abs(med) < args.max_strength)
     ev[x] = np.where(good, np.nan_to_num(med), 0)
     ok[x] = enough
@@ -323,7 +326,7 @@ def detect_template(blocks, args, w, dpi):
             groups[-1] = (groups[-1][0], max(groups[-1][1], x1))
         else:
             groups.append((x0, x1))
-    return groups, score
+    return groups, ev
 
 
 def line_span(gray, p, args, dpi):
@@ -472,6 +475,21 @@ def repair_pass(img, args, dpi, n):
             continue
         if width > args.max_width:
             print(f"  pass {n}: skipped x={x0}-{x1} (width {width} > {args.max_width}, likely image content)")
+            continue
+        if args.lines:
+            # Correct only paper-like pixels. Fitting a gain across text or
+            # interpolating from adjacent columns can erase narrow strokes.
+            for x in range(x0, x1 + 1):
+                if abs(score[x]) < 1:
+                    continue
+                col = img[:, x].astype(np.float32)
+                weight = np.clip((col.min(axis=1) - 180) / 40, 0, 1)
+                fixed = np.clip(np.rint(col - weight[:, None] * score[x]), 0, 255)
+                if np.any(fixed != col):
+                    img[:, x] = fixed
+                    changed.add(x)
+            strength = np.abs(score[x0:x1 + 1]).max()
+            print(f"  pass {n}: x={x0}-{x1} strength={strength:.1f} [paper]")
             continue
         # Also try the column either side (often partly affected); the
         # "ok" branch below leaves them untouched if they're actually fine.
