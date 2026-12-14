@@ -319,9 +319,9 @@ at known positions:
   than any sensor line, so it's ignored (`--max-strength`).
 - A page is only touched when at least 2 of the lines are evident.
 
-On those 106 pages, template mode matched only front-side pages, at the
-expected positions. It matched no backs, and nothing on the chart- and
-table-heavy pages.
+- Only paper blocks count towards agreement. The repair subtracts the
+  measured brightness offset from light pixels, tapering to zero when
+  the darkest RGB channel reaches 180. Dark strokes are left intact.
 
 | Setting | Default | |
 |---|---|---|
